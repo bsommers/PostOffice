@@ -87,7 +87,13 @@
   2. The same native scrape shows `postoffice_routing_duration_seconds` as a histogram (bucket, sum, and count series) and `postoffice_inflight_messages` as a gauge that rises while messages are in flight and returns to its idle value once drained.
   3. Constructing `PostOffice(use_native_engine=True)` brings up the native metrics/health server with no extra wiring, and `set_metrics_port` moves that server to the requested port.
   4. A conformance/shadow check fails whenever Python and native differ in exposed metric names or label sets, and passes on the shipped build.
-**Plans**: TBD
+**Plans:** 4 plans
+
+Plans:
+- [ ] 09-01-PLAN.md — Tracer + native sender_events, duration histogram, inflight gauge, route wrapper (NMET-01, NMET-02)
+- [ ] 09-02-PLAN.md — Native metrics server lifecycle on PostOffice: start/stop/reset, set_metrics_port move, bind failure (NMET-03)
+- [ ] 09-03-PLAN.md — Python-vs-native metric shape parity helper, standalone test, ShadowHarness divergence flag (NMET-04)
+- [ ] 09-04-PLAN.md — Docs, CHANGELOG, and phase gate incl. edge profile budget (NMET-01..04)
 
 #### Phase 10: Python OTLP Metrics Export & Safety Gates
 **Goal**: Operators can opt in to OTLP/HTTP metrics export from the Python engine using standard `OTEL_*` settings, with a guarantee that the exporter can never stall or drop routing traffic. The bounded, drop-oldest export pipeline built here is the shared safety gate reused by every later signal.
