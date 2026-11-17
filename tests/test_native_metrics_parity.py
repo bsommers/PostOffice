@@ -1,6 +1,8 @@
 """Python-vs-native Prometheus exposition shape parity (phase 09, NMET-04)."""
 
+import re
 import unittest
+from unittest import mock
 
 from postoffice.metrics import MetricsManager
 from postoffice.metrics_parity import (
@@ -10,6 +12,7 @@ from postoffice.metrics_parity import (
     metric_shape,
 )
 from postoffice.native import NativeEngine
+from postoffice.shadow import ShadowHarness
 
 NINE_FAMILIES = {
     "postoffice_messages_routed",
@@ -150,6 +153,157 @@ class MetricShapeHelperTests(unittest.TestCase):
         self.assertEqual(diff_metric_shapes(py_text, native_text), [])
         self.assertEqual(set(metric_shape(py_text)), NINE_FAMILIES)
         self.assertEqual(set(metric_shape(native_text)), NINE_FAMILIES)
+
+
+TRAFFIC_FAMILIES = [
+    "postoffice_messages_routed",
+    "postoffice_routing_errors",
+    "postoffice_routing_duration_seconds",
+    "postoffice_dlq_messages",
+    "postoffice_ingress",
+    "postoffice_sender_events",
+    "postoffice_inflight_messages",
+]
+
+
+def _drop_category(text: str) -> str:
+    """Removes the category label from every native sample (label order is sorted)."""
+    return re.sub(r'category="[^"]*",?', "", text).replace(",}", "}")
+
+
+def _scenario_harness() -> ShadowHarness:
+    harness = ShadowHarness(unroutable_policy="dlq")
+    harness.apply_action(
+        {"action": "set_dlq", "target_broker": "dlq_brk", "topic": "system/dlq"}
+    )
+    harness.apply_action(
+        {
+            "action": "set_ingress",
+            "rules": [
+                {"type": "max_payload_bytes", "max_bytes": 64, "action": "drop"}
+            ],
+        }
+    )
+    harness.apply_action(
+        {
+            "action": "add_route",
+            "source_broker": "mqtt_edge",
+            "source_topic": "sensors/+/temp",
+            "target_broker": "kafka_core",
+            "target_topic": "telemetry",
+            "kwargs": {},
+        }
+    )
+    harness.py_router.set_inflight_limit("mqtt_edge", 1000)
+    return harness
+
+
+def _scenario_messages():
+    return [
+        {
+            "source_broker": "mqtt_edge",
+            "topic": "sensors/s1/temp",
+            "payload": b"ok",
+            "now_ns": 1_000_000_000,
+        },
+        {
+            "source_broker": "mqtt_edge",
+            "topic": "sensors/s1/temp",
+            "payload": b"x" * 200,
+            "now_ns": 2_000_000_000,
+        },
+        {
+            "source_broker": "mqtt_edge",
+            "topic": "nowhere/unrouted",
+            "payload": b"lost",
+            "now_ns": 3_000_000_000,
+        },
+        {
+            "source_broker": "mqtt_edge",
+            "topic": "sensors/s2/temp",
+            "payload": b"fails",
+            "now_ns": 4_000_000_000,
+            "egress_failures": ["kafka_core"],
+        },
+    ]
+
+
+class TrafficParityTests(unittest.TestCase):
+    def setUp(self):
+        self.harness = _scenario_harness()
+        self.step_diffs = []
+        for msg in _scenario_messages():
+            self.step_diffs.extend(
+                self.harness.step(
+                    source_broker=msg["source_broker"],
+                    topic=msg["topic"],
+                    payload=msg["payload"],
+                    now_ns=msg["now_ns"],
+                    egress_failures=msg.get("egress_failures"),
+                )
+            )
+        self.py_text = self.harness.py_router.metrics.get_metrics_text()
+        self.native_text = self.harness.native.metrics_text()
+
+    def test_steps_have_no_diffs(self):
+        self.assertEqual(self.step_diffs, [])
+
+    def test_shapes_identical_with_all_traffic_families_populated(self):
+        diffs = diff_metric_shapes(
+            self.py_text, self.native_text, require_populated=TRAFFIC_FAMILIES
+        )
+        self.assertEqual(diffs, [], [str(d) for d in diffs])
+
+    def test_same_nine_families_and_sender_event_labels(self):
+        py = metric_shape(self.py_text)
+        nat = metric_shape(self.native_text)
+        self.assertEqual(set(py), NINE_FAMILIES)
+        self.assertEqual(set(nat), NINE_FAMILIES)
+        want = frozenset({frozenset({"source_broker", "category"})})
+        self.assertEqual(py["postoffice_sender_events"].label_sets, want)
+        self.assertEqual(nat["postoffice_sender_events"].label_sets, want)
+
+    def test_dropping_category_label_is_flagged(self):
+        mutated = _drop_category(self.native_text)
+        self.assertNotEqual(mutated, self.native_text)
+        diffs = diff_metric_shapes(self.py_text, mutated)
+        self.assertIn(
+            ("postoffice_sender_events", "label_names_mismatch"),
+            [(d.family, d.kind) for d in diffs],
+        )
+
+    def test_renaming_duration_family_is_flagged(self):
+        mutated = self.native_text.replace(
+            "postoffice_routing_duration_seconds", "postoffice_route_secs"
+        )
+        diffs = diff_metric_shapes(self.py_text, mutated)
+        kinds = {(d.family, d.kind) for d in diffs}
+        self.assertIn(("postoffice_routing_duration_seconds", "missing_in_native"), kinds)
+        self.assertIn(("postoffice_route_secs", "missing_in_python"), kinds)
+
+    def test_harness_metrics_diffs_matches_direct_diff(self):
+        self.assertEqual(
+            self.harness.metrics_diffs(require_populated=TRAFFIC_FAMILIES), []
+        )
+
+    def test_run_soak_clean_on_shipped_build(self):
+        harness = _scenario_harness()
+        report = harness.run_soak(_scenario_messages())
+        self.assertTrue(report.is_clean, report.diffs)
+
+    def test_run_soak_flags_patched_native_divergence(self):
+        harness = _scenario_harness()
+        real = harness.native.metrics_text
+        with mock.patch.object(
+            harness.native,
+            "metrics_text",
+            side_effect=lambda: _drop_category(real()),
+        ):
+            report = harness.run_soak(_scenario_messages())
+        self.assertFalse(report.is_clean)
+        self.assertTrue(
+            any(d.field.startswith("metrics") for d in report.diffs), report.diffs
+        )
 
 
 if __name__ == "__main__":
