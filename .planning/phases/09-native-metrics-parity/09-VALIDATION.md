@@ -1,9 +1,9 @@
 ---
 phase: "09"
 slug: native-metrics-parity
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+status: complete
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-11-11"
 ---
 
@@ -31,15 +31,15 @@ created: "2026-11-11"
 
 | Task ID | Plan | Wave | Requirement | Test Type | Automated Command | Status |
 |---------|------|------|-------------|-----------|-------------------|--------|
-| 09-01-01 | 01 | 1 | NMET-01 (+ NMET-03 start/stop path) | tracer: Rust unit + Python HTTP scrape | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && cargo test --release --lib --manifest-path native/libpostoffice/Cargo.toml sender_events && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_render.py -v` | ⬜ pending |
-| 09-01-02 | 01 | 1 | NMET-02 | Rust unit (histogram, gauge, wrapper, cap, escaping) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && cargo test --release --lib --manifest-path native/libpostoffice/Cargo.toml` | ⬜ pending |
-| 09-01-03 | 01 | 1 | NMET-02 | Python ctypes + HTTP scrape, bucket identity with Python | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_render.py tests/test_phase3_native_worker_core.py tests/test_phase4_operational_parity.py tests/test_metrics.py -v` | ⬜ pending |
-| 09-02-01 | 02 | 2 | NMET-03 | Python loopback lifecycle (start/stop/reset/bind failure) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_lifecycle.py tests/test_postoffice.py tests/test_security_hardening.py tests/test_p0_hardening.py tests/test_phase5_consolidation.py -v` | ⬜ pending |
-| 09-02-02 | 02 | 2 | NMET-03 | Python loopback (set_metrics_port move, restore on failure) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_lifecycle.py tests/test_postoffice.py tests/test_security_hardening.py tests/test_p0_hardening.py -v` | ⬜ pending |
-| 09-03-01 | 03 | 2 | NMET-04 | Python unit (shape helper, negative cases, traffic-free real engines) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_parity.py -v` | ⬜ pending |
-| 09-03-02 | 03 | 2 | NMET-04 (+ NMET-01 label parity) | Python scenario parity + ShadowHarness divergence | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_parity.py tests/test_phase3_shadow_mode.py tests/test_route_filtering.py tests/test_live_soak_harness.py tests/test_conformance.py -v` | ⬜ pending |
-| 09-04-01 | 04 | 3 | NMET-01..04 (docs) | grep gates with baseline 0 | `for p in 'native_metrics_port' 'diff_metric_shapes' 'metrics_diffs' 'route_native' 'use_native_engine=True' 'cargo build --release'; do grep -q -- "$p" docs/user-guide/observability-and-dlq.md \|\| exit 1; done` (plus CHANGELOG checks in the plan) | ⬜ pending |
-| 09-04-02 | 04 | 3 | NMET-01..04 (phase gate) | full suite + cargo test + edge profile | see plan 09-04 Task 2 `<automated>` | ⬜ pending |
+| 09-01-01 | 01 | 1 | NMET-01 (+ NMET-03 start/stop path) | tracer: Rust unit + Python HTTP scrape | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && cargo test --release --lib --manifest-path native/libpostoffice/Cargo.toml sender_events && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_render.py -v` | passed (exit 0) |
+| 09-01-02 | 01 | 1 | NMET-02 | Rust unit (histogram, gauge, wrapper, cap, escaping) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && cargo test --release --lib --manifest-path native/libpostoffice/Cargo.toml` | passed (exit 0) |
+| 09-01-03 | 01 | 1 | NMET-02 | Python ctypes + HTTP scrape, bucket identity with Python | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_render.py tests/test_phase3_native_worker_core.py tests/test_phase4_operational_parity.py tests/test_metrics.py -v` | passed (exit 0) |
+| 09-02-01 | 02 | 2 | NMET-03 | Python loopback lifecycle (start/stop/reset/bind failure) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_lifecycle.py tests/test_postoffice.py tests/test_security_hardening.py tests/test_p0_hardening.py tests/test_phase5_consolidation.py -v` | passed (exit 0) |
+| 09-02-02 | 02 | 2 | NMET-03 | Python loopback (set_metrics_port move, restore on failure) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_lifecycle.py tests/test_postoffice.py tests/test_security_hardening.py tests/test_p0_hardening.py -v` | passed (exit 0) |
+| 09-03-01 | 03 | 2 | NMET-04 | Python unit (shape helper, negative cases, traffic-free real engines) | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_parity.py -v` | passed (exit 0) |
+| 09-03-02 | 03 | 2 | NMET-04 (+ NMET-01 label parity) | Python scenario parity + ShadowHarness divergence | `cargo build --release --manifest-path native/libpostoffice/Cargo.toml && PYTHONPATH=src .venv/bin/python -m unittest tests/test_native_metrics_parity.py tests/test_phase3_shadow_mode.py tests/test_route_filtering.py tests/test_live_soak_harness.py tests/test_conformance.py -v` | passed (exit 0) |
+| 09-04-01 | 04 | 3 | NMET-01..04 (docs) | grep gates with baseline 0 | `for p in 'native_metrics_port' 'diff_metric_shapes' 'metrics_diffs' 'route_native' 'use_native_engine=True' 'cargo build --release'; do grep -q -- "$p" docs/user-guide/observability-and-dlq.md \|\| exit 1; done` (plus CHANGELOG checks in the plan) | passed (exit 0) |
+| 09-04-02 | 04 | 3 | NMET-01..04 (phase gate) | full suite + cargo test + edge profile | see plan 09-04 Task 2 `<automated>` | passed (exit 0) |
 
 ## Success Criteria Coverage
 
@@ -52,8 +52,8 @@ created: "2026-11-11"
 
 ## Wave 0 Requirements
 
-- [ ] Parity helper that drops Python `*_created` families and compares name/type (and label-name sets where both sides have samples) — created RED-first in 09-03-01 (`src/postoffice/metrics_parity.py`, `tests/test_native_metrics_parity.py`)
-- [ ] Every new test file is created RED-first inside its own task (TDD), so no separate scaffold plan is needed: `tests/test_native_metrics_render.py` (09-01-01), `tests/test_native_metrics_lifecycle.py` (09-02-01), `tests/test_native_metrics_parity.py` (09-03-01); Rust unit tests live in `engine.rs` `mod tests` (09-01-01, 09-01-02)
+- [x] Parity helper that drops Python `*_created` families and compares name/type (and label-name sets where both sides have samples) — created RED-first in 09-03-01 (`src/postoffice/metrics_parity.py`, `tests/test_native_metrics_parity.py`)
+- [x] Every new test file is created RED-first inside its own task (TDD), so no separate scaffold plan is needed: `tests/test_native_metrics_render.py` (09-01-01), `tests/test_native_metrics_lifecycle.py` (09-02-01), `tests/test_native_metrics_parity.py` (09-03-01); Rust unit tests live in `engine.rs` `mod tests` (09-01-01, 09-01-02)
 
 ## Manual-Only Verifications
 
