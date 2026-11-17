@@ -396,6 +396,17 @@ impl MetricsRegistry {
             ));
         }
 
+        out.push_str("# HELP postoffice_sender_events_total Problem events attributed to senders, by category (per-sender detail: sender_report)\n");
+        out.push_str("# TYPE postoffice_sender_events_total counter\n");
+        for ((sb, cat), count) in &self.sender_events {
+            out.push_str(&format!(
+                "postoffice_sender_events_total{{category=\"{}\",source_broker=\"{}\"}} {}.0\n",
+                escape_str_inner(cat),
+                escape_str_inner(sb),
+                count
+            ));
+        }
+
         out.push_str("# HELP postoffice_control_events_total Control Plane events and state entries seen by a Data Plane worker, by outcome\n");
         out.push_str("# TYPE postoffice_control_events_total counter\n");
         for (res, count) in &self.control_events {

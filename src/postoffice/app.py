@@ -45,6 +45,7 @@ class PostOffice:
         self.dlq_broker = dlq_broker
         self.dlq_topic = dlq_topic
         self.native_engine: Optional[Any] = None
+        self._native_metrics_port: Optional[int] = None
         if use_native_engine:
             from postoffice.native import NativeEngine
 
@@ -119,6 +120,11 @@ class PostOffice:
             self._inflight_limits[broker] = dict(
                 max_inflight=max_inflight, low_water=low_water, lease_timeout=lease_timeout)
         self.router.set_inflight_limit(broker, max_inflight, low_water=low_water, lease_timeout=lease_timeout)
+
+    @property
+    def native_metrics_port(self) -> Optional[int]:
+        """Bound port of the native metrics server, or ``None`` when it is not running."""
+        return self._native_metrics_port
 
     def set_metrics_port(self, port: Optional[int], addr: Optional[str] = None) -> None:
         """Sets the HTTP port for Prometheus metrics; ``addr`` (default loopback) must be widened explicitly."""
@@ -271,7 +277,13 @@ class PostOffice:
         """
         self.is_running = True
         if self.metrics_port is not None:
-            self.router.metrics.start_server(self.metrics_port, addr=self.metrics_addr)
+            if self.native_engine is not None:
+                # Native replaces the Python server: single scrape target per worker (D-03).
+                self._native_metrics_port = self.native_engine.start_metrics_server(
+                    self.metrics_addr, self.metrics_port
+                )
+            else:
+                self.router.metrics.start_server(self.metrics_port, addr=self.metrics_addr)
 
         logger.info("Starting all PostOffice broker connections...")
         for name, broker in self.brokers.items():
@@ -285,6 +297,9 @@ class PostOffice:
         Stops and cleans up connections for all registered brokers and metrics server.
         """
         logger.info("Stopping all PostOffice broker connections...")
+        if self.native_engine is not None:
+            self.native_engine.stop_metrics_server()
+            self._native_metrics_port = None
         self.router.metrics.stop_server()
         for name, broker in self.brokers.items():
             try:
