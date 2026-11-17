@@ -63,7 +63,9 @@ class MetricShapeHelperTests(unittest.TestCase):
         self.assertIn("missing_in_native", kinds)
 
     def test_missing_in_python(self):
-        py = BASE.split("# HELP postoffice_inflight_messages")[0]
+        py = "\n".join(
+            ln for ln in BASE.splitlines() if "postoffice_inflight_messages" not in ln
+        ) + "\n"
         diffs = diff_metric_shapes(py, BASE)
         self.assertEqual(_kinds(diffs), ["missing_in_python"])
         self.assertEqual(diffs[0].family, "postoffice_inflight_messages")
