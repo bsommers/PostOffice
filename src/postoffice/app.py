@@ -129,9 +129,32 @@ class PostOffice:
 
     def set_metrics_port(self, port: Optional[int], addr: Optional[str] = None) -> None:
         """Sets the HTTP port for Prometheus metrics; ``addr`` (default loopback) must be widened explicitly."""
+        prev_port, prev_addr = self.metrics_port, self.metrics_addr
+        prev_bound = self._native_metrics_port
         self.metrics_port = port
         if addr is not None:
             self.metrics_addr = addr
+        if self.native_engine is None or not self._started:
+            return
+        # Native server is running: move = restart on the new port/addr (D-03).
+        self._stop_native_metrics()
+        if port is None:
+            return
+        try:
+            self._start_native_metrics()
+        except RuntimeError:
+            self.metrics_port, self.metrics_addr = prev_port, prev_addr
+            if prev_bound is not None:
+                try:
+                    self._native_metrics_port = self.native_engine.start_metrics_server(
+                        prev_addr, prev_bound
+                    )
+                except RuntimeError as restore_exc:
+                    self._native_metrics_port = None
+                    logger.error(
+                        f"Failed to restore native metrics server on {prev_addr}:{prev_bound}: {restore_exc}"
+                    )
+            raise
 
     def reload_broker_security(
         self,
