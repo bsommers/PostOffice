@@ -156,5 +156,89 @@ class TestNativeMetricsStartStop(_LifecycleBase):
         self.assertIsNone(po.router.metrics.bound_port)
 
 
+class TestNativeSetMetricsPort(_LifecycleBase):
+    def test_move_to_new_port(self):
+        a, b = _free_port(), _free_port()
+        po = self.make(a)
+        po.start()
+        po.set_metrics_port(b)
+        self.assertEqual(po.metrics_port, b)
+        self.assertEqual(po.native_metrics_port, b)
+        self.assertEqual(_get(b, "/metrics")[0], 200)
+        self.assertTrue(_refuses(a))
+
+    def test_move_to_ephemeral_port(self):
+        a = _free_port()
+        po = self.make(a)
+        po.start()
+        po.set_metrics_port(0)
+        new = po.native_metrics_port
+        self.assertIsNotNone(new)
+        self.assertNotEqual(new, 0)
+        self.assertEqual(_get(new, "/metrics")[0], 200)
+        self.assertTrue(_refuses(a))
+
+    def test_move_without_addr_keeps_loopback(self):
+        po = self.make(0)
+        po.start()
+        po.set_metrics_port(_free_port())
+        self.assertEqual(po.metrics_addr, "127.0.0.1")
+        po.set_metrics_port(_free_port(), addr="127.0.0.1")
+        self.assertEqual(po.metrics_addr, "127.0.0.1")
+        self.assertEqual(_get(po.native_metrics_port, "/metrics")[0], 200)
+
+    def test_none_stops_server_and_later_port_restores(self):
+        a, b = _free_port(), _free_port()
+        po = self.make(a)
+        po.start()
+        po.set_metrics_port(None)
+        self.assertIsNone(po.native_metrics_port)
+        self.assertTrue(_refuses(a))
+        po.set_metrics_port(b)
+        self.assertEqual(po.native_metrics_port, b)
+        self.assertEqual(_get(b, "/metrics")[0], 200)
+
+    def test_before_start_only_stores(self):
+        p = _free_port()
+        po = self.make(None)
+        po.set_metrics_port(p)
+        self.assertIsNone(po.native_metrics_port)
+        self.assertTrue(_refuses(p))
+        po.start()
+        self.assertEqual(po.native_metrics_port, p)
+        self.assertEqual(_get(p, "/metrics")[0], 200)
+
+    def test_after_stop_only_stores(self):
+        po = self.make(0)
+        po.start()
+        po.stop()
+        p = _free_port()
+        po.set_metrics_port(p)
+        self.assertEqual(po.metrics_port, p)
+        self.assertIsNone(po.native_metrics_port)
+        self.assertTrue(_refuses(p))
+
+    def test_failed_move_raises_and_restores_previous_server(self):
+        a = _free_port()
+        busy = self.occupy_port()
+        po = self.make(a)
+        po.start()
+        with self.assertRaises(RuntimeError):
+            po.set_metrics_port(busy)
+        self.assertEqual(po.metrics_port, a)
+        self.assertEqual(po.metrics_addr, "127.0.0.1")
+        self.assertEqual(po.native_metrics_port, a)
+        self.assertEqual(_get(a, "/metrics")[0], 200)
+
+    def test_python_engine_set_metrics_port_only_stores(self):
+        po = self.make(None, native=False)
+        po.start()
+        p = _free_port()
+        po.set_metrics_port(p, addr="127.0.0.1")
+        self.assertEqual(po.metrics_port, p)
+        self.assertIsNone(po.native_metrics_port)
+        self.assertTrue(_refuses(p))
+
+
 if __name__ == "__main__":
     unittest.main()
