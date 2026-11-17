@@ -1983,4 +1983,26 @@ mod tests {
             &JsonValue::Object(vec![])
         ));
     }
+
+    #[test]
+    fn test_render_includes_sender_events() {
+        let mut m = MetricsRegistry::new(100);
+        m.record_sender_event("a", "oversize");
+        let text = m.render_prometheus();
+        assert!(text.contains(
+            "# HELP postoffice_sender_events_total Problem events attributed to senders, by category (per-sender detail: sender_report)\n"
+        ));
+        assert!(text.contains("# TYPE postoffice_sender_events_total counter\n"));
+        assert!(text.contains(
+            "postoffice_sender_events_total{category=\"oversize\",source_broker=\"a\"} 1.0\n"
+        ));
+    }
+
+    #[test]
+    fn test_render_sender_events_declared_when_empty() {
+        let m = MetricsRegistry::new(100);
+        let text = m.render_prometheus();
+        assert!(text.contains("# TYPE postoffice_sender_events_total counter\n"));
+        assert!(!text.contains("postoffice_sender_events_total{"));
+    }
 }
