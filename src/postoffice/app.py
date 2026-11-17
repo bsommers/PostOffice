@@ -46,6 +46,7 @@ class PostOffice:
         self.dlq_topic = dlq_topic
         self.native_engine: Optional[Any] = None
         self._native_metrics_port: Optional[int] = None
+        self._started = False
         if use_native_engine:
             from postoffice.native import NativeEngine
 
@@ -271,19 +272,38 @@ class PostOffice:
         except Exception as e:
             logger.error(f"Failed to subscribe {broker_name} to {topic}: {e}")
 
+    def _start_native_metrics(self) -> None:
+        """Binds the native metrics/health server; raises ``RuntimeError`` naming addr:port on failure."""
+        try:
+            self._native_metrics_port = self.native_engine.start_metrics_server(
+                self.metrics_addr, self.metrics_port
+            )
+        except RuntimeError as exc:
+            self._native_metrics_port = None
+            raise RuntimeError(
+                f"Failed to start native metrics server on {self.metrics_addr}:{self.metrics_port}: {exc}"
+            ) from exc
+
+    def _stop_native_metrics(self) -> None:
+        """Stops the native metrics server (idempotent; no-op without a native engine)."""
+        if self.native_engine is not None:
+            self.native_engine.stop_metrics_server()
+        self._native_metrics_port = None
+
     def start(self) -> None:
         """
         Starts connections for all registered brokers and metrics HTTP server if configured.
         """
-        self.is_running = True
-        if self.metrics_port is not None:
-            if self.native_engine is not None:
-                # Native replaces the Python server: single scrape target per worker (D-03).
-                self._native_metrics_port = self.native_engine.start_metrics_server(
-                    self.metrics_addr, self.metrics_port
-                )
-            else:
+        if self.metrics_port is not None and self.native_engine is not None:
+            # Native replaces the Python server: single scrape target per worker (D-03).
+            # Bind before flipping is_running / connecting brokers so a failure leaves a clean state.
+            self._start_native_metrics()
+            self.is_running = True
+        else:
+            self.is_running = True
+            if self.metrics_port is not None:
                 self.router.metrics.start_server(self.metrics_port, addr=self.metrics_addr)
+        self._started = True
 
         logger.info("Starting all PostOffice broker connections...")
         for name, broker in self.brokers.items():
@@ -297,9 +317,8 @@ class PostOffice:
         Stops and cleans up connections for all registered brokers and metrics server.
         """
         logger.info("Stopping all PostOffice broker connections...")
-        if self.native_engine is not None:
-            self.native_engine.stop_metrics_server()
-            self._native_metrics_port = None
+        self._started = False
+        self._stop_native_metrics()
         self.router.metrics.stop_server()
         for name, broker in self.brokers.items():
             try:
