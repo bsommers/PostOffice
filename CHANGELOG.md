@@ -4,6 +4,18 @@ All notable changes to the PostOffice project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Native Metrics Parity (Phase 9):**
+  - `NMET-01`: `postoffice_sender_events_total` rendered natively by [`native/libpostoffice/src/engine.rs`](native/libpostoffice/src/engine.rs) with the same labels as the Python engine.
+  - `NMET-02`: native `postoffice_routing_duration_seconds` histogram (Prometheus default buckets) and route-scoped `postoffice_inflight_messages` gauge.
+  - `NMET-03`: native metrics server lifecycle on `PostOffice` (`start()`, `native_metrics_port`, `set_metrics_port`, `stop()`/`reset()`, `RuntimeError` on bind failure).
+  - `NMET-04`: Python-vs-native exposition parity check in [`src/postoffice/metrics_parity.py`](src/postoffice/metrics_parity.py) and `ShadowHarness.metrics_diffs` (`tests/test_native_metrics_parity.py`).
+
+### Changed
+- With `use_native_engine=True`, the native metrics server replaces the Python metrics server.
+
 ## [3.1.0] - 2026-11-08
 
 ### Added
