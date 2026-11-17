@@ -10,6 +10,8 @@ PostOffice provides enterprise-grade observability and failure isolation via Pro
 - [Prometheus Metrics Instrumentation](#prometheus-metrics-instrumentation)
   - [Metric Collectors Reference](#metric-collectors-reference)
   - [Enabling the HTTP Scraping Endpoint](#enabling-the-http-scraping-endpoint)
+  - [Native Engine Metrics Server](#native-engine-metrics-server)
+  - [Metric Parity Between Engines](#metric-parity-between-engines)
   - [Scraping via Prometheus / OpenTelemetry](#scraping-via-prometheus--opentelemetry)
 - [Dead Letter Queue (DLQ) Routing](#dead-letter-queue-dlq-routing)
   - [Global Default vs. Per-Route DLQ](#global-default-vs-per-route-dlq)
@@ -29,13 +31,13 @@ PostOffice embeds Prometheus instrumentation via `MetricsManager`, providing rea
 |---|---|---|---|
 | `postoffice_messages_routed_total` | Counter | `source_broker`, `target_broker`, `status` | Total count of messages routed, labeled by delivery outcome (`"success"` or `"error"`). |
 | `postoffice_routing_errors_total` | Counter | `source_broker`, `error_type` | Total errors encountered, classified by type (`"unroutable"`, `"unroutable_nacked"`, `"unroutable_dropped"`, `"publish_failure"`, `"circuit_breaker_open"`, `"schema_validation_error"`, `"unregistered_target"`, `"dlq_recursion"`). |
-| `postoffice_routing_duration_seconds` | Histogram | `source_broker` | Latency distribution of routing operations from ingress receipt to egress dispatch. |
+| `postoffice_routing_duration_seconds` | Histogram | `source_broker` | Latency distribution of routing operations from ingress receipt to egress dispatch. Both engines use the same default buckets: `0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0` plus `+Inf`. |
 | `postoffice_dlq_messages_total` | Counter | `source_broker`, `dlq_broker`, `dlq_topic` | Total messages diverted into Dead Letter Queues. |
 | `postoffice_dlq_refused_total` | Counter | `source_broker`, `reason` | DLQ writes refused by the budget (`oversize`, `rate`, `bytes`). A rising value means a sender is misbehaving or misconfigured. |
 | `postoffice_control_events_total` | Counter | `result` | Control Plane events seen by a Data Plane worker, by outcome (`applied`, `stale`, `gap`, `unsigned`, `bad_signature`, `bad_version`, `oversize`, `rate_limited`, `forbidden_action`, `invalid`). See [Securing the Control Plane](distributed-plane.md#securing-the-control-plane). |
 | `postoffice_ingress_total` | Counter | `source_broker`, `rule`, `action` | Messages stopped by the ingress firewall. See [Ingress Firewall](ingress-firewall.md#metrics). |
 | `postoffice_sender_events_total` | Counter | `source_broker`, `category` | Problem events attributed to senders. |
-| `postoffice_inflight_messages` | Gauge | `source_broker` | Accepted messages not yet acknowledged. |
+| `postoffice_inflight_messages` | Gauge | `source_broker` | Accepted messages not yet acknowledged. The engines differ: the Python engine reports leases for sources with `set_inflight_limit` until ack/nack. The native engine is route-scoped: it counts a message from entry to exit of `route()` and emits a `0.0` series for every accepted source. Because scrapes serialise with routing, the native value reads as an idle/presence indicator rather than a queue depth. |
 | `postoffice_circuit_breaker_state` | Gauge | `target_broker` | Current state of per-broker egress circuit breaker (`0` = `CLOSED`, `1` = `OPEN`, `2` = `HALF_OPEN`). |
 
 ### Enabling the HTTP Scraping Endpoint
@@ -51,7 +53,45 @@ po.add_route("mqtt_local", "sensors/#", "kafka_main", "raw.sensors")
 po.start()
 ```
 
-When `po.start()` is called, a lightweight WSGI HTTP server starts in a background daemon thread exposing `/metrics` on port 9100. Calling `po.stop()` or `po.reset()` terminates the server cleanly.
+With the Python engine, when `po.start()` is called, a lightweight WSGI HTTP server starts in a background daemon thread exposing `/metrics` on port 9100. Calling `po.stop()` or `po.reset()` terminates the server cleanly.
+
+### Native Engine Metrics Server
+
+With the native engine, the Rust `NativeEngine` serves `/metrics`, `/healthz` and `/readyz` itself:
+
+```python
+po = PostOffice(metrics_port=9100, use_native_engine=True)   # starts nothing yet
+po.start()                      # brings up the native server
+print(po.native_metrics_port)   # the bound port (use metrics_port=0 for an ephemeral port)
+po.set_metrics_port(9200)       # move it; addr=None keeps the current bind address
+po.stop()                       # tears the server down (po.reset() does too)
+```
+
+- **Lifecycle:** construction has no side effects (decision D-03, which takes precedence over the ROADMAP wording that says construction starts it). The server starts in `po.start()`, `po.set_metrics_port(port, addr=None)` moves a running server, and `po.stop()` / `po.reset()` tear it down.
+- **Failures:** a bind failure raises `RuntimeError` from `start()`, naming the address and port. If a `set_metrics_port` move fails, the previous server is restored.
+- **Bind address:** the default stays `127.0.0.1`. The endpoint is unauthenticated, so widen `addr` only explicitly and front it with network controls (firewall, mesh policy or an authenticating proxy).
+- **Single scrape target:** the native server replaces the Python server, so each worker exposes exactly one scrape target.
+- **Scope:** the native scrape shows only traffic routed through `route_native` / the native engine. Messages that flow through the Python `Router` via broker plugins are not in that scrape.
+
+### Metric Parity Between Engines
+
+Both engines expose the same nine metric families with the same label names, including `postoffice_sender_events_total` (`source_broker`, `category`), the routing-duration histogram and the inflight gauge. Python's `*_created` gauge families are an artifact of `prometheus_client`; the native engine intentionally does not emit them and the parity check ignores them.
+
+To check parity programmatically:
+
+```python
+from postoffice.metrics_parity import diff_metric_shapes
+
+diffs = diff_metric_shapes(python_text, native_text)   # [] when shapes match
+```
+
+`diff_metric_shapes` compares family names, types, sample names and (where both sides have samples) label-name sets. During shadow runs, `ShadowHarness.metrics_diffs()` runs the same check against both engines, and `ShadowHarness.run_soak` reports any divergence as `metrics:<family>:<kind>` entries in `ShadowReport`, which then is not clean.
+
+Python loads the prebuilt `libpostoffice.so`, so after editing Rust, rebuild it before running tests or the parity check:
+
+```bash
+cargo build --release --manifest-path native/libpostoffice/Cargo.toml
+```
 
 ### Scraping via Prometheus / OpenTelemetry
 
@@ -73,8 +113,10 @@ postoffice_messages_routed_total{source_broker="mqtt_local",status="success",tar
 
 # HELP postoffice_routing_duration_seconds Latency of message routing operations in seconds
 # TYPE postoffice_routing_duration_seconds histogram
-postoffice_routing_duration_seconds_bucket{le="0.001",source_broker="mqtt_local"} 14190.0
-postoffice_routing_duration_seconds_bucket{le="0.005",source_broker="mqtt_local"} 14205.0
+postoffice_routing_duration_seconds_bucket{le="0.005",source_broker="mqtt_local"} 14190.0
+postoffice_routing_duration_seconds_bucket{le="0.01",source_broker="mqtt_local"} 14205.0
+# ... remaining default buckets up to 10.0 ...
+postoffice_routing_duration_seconds_bucket{le="+Inf",source_broker="mqtt_local"} 14205.0
 postoffice_routing_duration_seconds_sum{source_broker="mqtt_local"} 8.52
 postoffice_routing_duration_seconds_count{source_broker="mqtt_local"} 14205.0
 ```
