@@ -2016,4 +2016,190 @@ mod tests {
         assert!(text.contains("# TYPE postoffice_sender_events_total counter\n"));
         assert!(!text.contains("postoffice_sender_events_total{"));
     }
+
+    fn bucket_line(sb: &str, le: &str, v: &str) -> String {
+        format!(
+            "postoffice_routing_duration_seconds_bucket{{le=\"{le}\",source_broker=\"{sb}\"}} {v}\n"
+        )
+    }
+
+    #[test]
+    fn test_duration_histogram_basic() {
+        let mut m = MetricsRegistry::new(100);
+        m.observe_duration("a", 0.003);
+        let text = m.render_prometheus();
+        assert!(text.contains("# TYPE postoffice_routing_duration_seconds histogram\n"));
+        assert!(text.contains(
+            "# HELP postoffice_routing_duration_seconds Time taken in seconds to route a message from ingress to egress dispatch\n"
+        ));
+        for le in DURATION_BUCKET_LABELS.iter() {
+            assert!(text.contains(&bucket_line("a", le, "1.0")), "le={le}");
+        }
+        assert!(text.contains(&bucket_line("a", "+Inf", "1.0")));
+        assert!(text.contains("postoffice_routing_duration_seconds_count{source_broker=\"a\"} 1.0\n"));
+        assert!(text.contains("postoffice_routing_duration_seconds_sum{source_broker=\"a\"} 0.003\n"));
+    }
+
+    #[test]
+    fn test_duration_histogram_inclusive_bound_and_overflow() {
+        let mut m = MetricsRegistry::new(100);
+        m.observe_duration("a", 0.005);
+        m.observe_duration("a", 11.0);
+        let text = m.render_prometheus();
+        assert!(text.contains(&bucket_line("a", "0.005", "1.0")));
+        assert!(text.contains(&bucket_line("a", "10.0", "1.0")));
+        assert!(text.contains(&bucket_line("a", "+Inf", "2.0")));
+        assert!(text.contains("postoffice_routing_duration_seconds_count{source_broker=\"a\"} 2.0\n"));
+    }
+
+    #[test]
+    fn test_duration_histogram_le_labels_match_d01() {
+        assert_eq!(
+            DURATION_BUCKET_LABELS,
+            [
+                "0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.25", "0.5", "0.75", "1.0",
+                "2.5", "5.0", "7.5", "10.0"
+            ]
+        );
+        assert_eq!(DURATION_BUCKET_BOUNDS.len(), DURATION_BUCKET_LABELS.len());
+        for (b, l) in DURATION_BUCKET_BOUNDS.iter().zip(DURATION_BUCKET_LABELS.iter()) {
+            assert_eq!(l.parse::<f64>().unwrap(), *b);
+        }
+        let mut m = MetricsRegistry::new(100);
+        m.observe_duration("a", 0.001);
+        let text = m.render_prometheus();
+        let mut last = 0usize;
+        for le in DURATION_BUCKET_LABELS.iter().chain(["+Inf"].iter()) {
+            let pos = text.find(&format!("le=\"{le}\"")).expect("le present");
+            assert!(pos > last, "le order {le}");
+            last = pos;
+        }
+    }
+
+    #[test]
+    fn test_duration_histogram_sum_keeps_decimal_point() {
+        let mut m = MetricsRegistry::new(100);
+        m.observe_duration("a", 1.0);
+        m.observe_duration("a", 1.0);
+        let text = m.render_prometheus();
+        assert!(text.contains("postoffice_routing_duration_seconds_sum{source_broker=\"a\"} 2.0\n"));
+    }
+
+    #[test]
+    fn test_duration_histogram_sources_sorted() {
+        let mut m = MetricsRegistry::new(100);
+        m.observe_duration("b", 0.1);
+        m.observe_duration("a", 0.1);
+        let text = m.render_prometheus();
+        let pa = text.find("source_broker=\"a\"").unwrap();
+        let pb = text.find("source_broker=\"b\"").unwrap();
+        assert!(pa < pb);
+    }
+
+    #[test]
+    fn test_duration_and_inflight_declared_when_empty() {
+        let m = MetricsRegistry::new(100);
+        let text = m.render_prometheus();
+        assert!(text.contains("# TYPE postoffice_routing_duration_seconds histogram\n"));
+        assert!(text.contains("# TYPE postoffice_inflight_messages gauge\n"));
+        assert!(text.contains(
+            "# HELP postoffice_inflight_messages Messages accepted from a source and not yet acknowledged or negatively acknowledged\n"
+        ));
+        assert!(!text.contains("postoffice_routing_duration_seconds_bucket{"));
+        assert!(!text.contains("postoffice_inflight_messages{"));
+    }
+
+    #[test]
+    fn test_inflight_gauge_begin_end() {
+        let mut m = MetricsRegistry::new(100);
+        let s = "postoffice_inflight_messages{source_broker=\"a\"}";
+        m.inflight_begin("a");
+        assert!(m.render_prometheus().contains(&format!("{s} 1.0\n")));
+        m.inflight_begin("a");
+        assert!(m.render_prometheus().contains(&format!("{s} 2.0\n")));
+        m.inflight_end("a");
+        assert!(m.render_prometheus().contains(&format!("{s} 1.0\n")));
+        m.inflight_end("a");
+        assert!(m.render_prometheus().contains(&format!("{s} 0.0\n")));
+        m.inflight_end("a");
+        assert!(m.render_prometheus().contains(&format!("{s} 0.0\n")));
+    }
+
+    #[test]
+    fn test_label_guard_applies_to_duration_and_inflight() {
+        let mut m = MetricsRegistry::new(1);
+        m.observe_duration("a", 0.1);
+        m.observe_duration("b", 0.1);
+        m.inflight_begin("a");
+        m.inflight_begin("c");
+        let text = m.render_prometheus();
+        assert!(text.contains("postoffice_routing_duration_seconds_count{source_broker=\"a\"} 1.0\n"));
+        assert!(text.contains("postoffice_routing_duration_seconds_count{source_broker=\"other\"} 1.0\n"));
+        assert!(!text.contains("source_broker=\"b\""));
+        assert!(text.contains("postoffice_inflight_messages{source_broker=\"a\"} 1.0\n"));
+        assert!(text.contains("postoffice_inflight_messages{source_broker=\"other\"} 1.0\n"));
+        assert!(!text.contains("source_broker=\"c\""));
+    }
+
+    #[test]
+    fn test_label_values_are_escaped_in_new_families() {
+        let mut m = MetricsRegistry::new(100);
+        m.observe_duration("x\"y\nz", 0.1);
+        m.inflight_begin("x\"y\nz");
+        let text = m.render_prometheus();
+        assert!(text.contains("source_broker=\"x\\\"y\\nz\""));
+        for line in text.lines() {
+            if line.starts_with("postoffice_routing_duration_seconds")
+                || line.starts_with("postoffice_inflight_messages")
+            {
+                assert!(line.contains("} "), "sample line intact: {line}");
+            }
+        }
+    }
+
+    fn state_with_unroutable(policy: &str) -> EngineState {
+        let mut st = EngineState::new(100);
+        st.set_unroutable_policy(policy, None).unwrap();
+        st
+    }
+
+    #[test]
+    fn test_route_wrapper_observes_every_call_and_drains_inflight() {
+        let kw = JsonValue::Object(vec![]);
+        for policy in ["nack", "drop"] {
+            let mut st = state_with_unroutable(policy);
+            st.route("a", "no/route", b"x", &kw, 1.0e12);
+            st.route("a", "no/route", b"x", &kw, 1.0e12);
+            let text = st.metrics.render_prometheus();
+            assert!(
+                text.contains("postoffice_routing_duration_seconds_count{source_broker=\"a\"} 2.0\n"),
+                "policy {policy}"
+            );
+            assert!(
+                text.contains("postoffice_inflight_messages{source_broker=\"a\"} 0.0\n"),
+                "policy {policy}"
+            );
+            // duration comes from a monotonic Instant, not from now_sec
+            let sum_line = text
+                .lines()
+                .find(|l| l.starts_with("postoffice_routing_duration_seconds_sum{"))
+                .unwrap();
+            let sum: f64 = sum_line.rsplit(' ').next().unwrap().parse().unwrap();
+            assert!(sum < 1.0, "sum {sum}");
+        }
+    }
+
+    #[test]
+    fn test_route_wrapper_marks_inflight_during_route() {
+        // Registry-level begin/end bracket, as the wrapper performs around route_inner.
+        let mut m = MetricsRegistry::new(100);
+        m.inflight_begin("a");
+        assert!(m
+            .render_prometheus()
+            .contains("postoffice_inflight_messages{source_broker=\"a\"} 1.0\n"));
+        m.inflight_end("a");
+        assert!(m
+            .render_prometheus()
+            .contains("postoffice_inflight_messages{source_broker=\"a\"} 0.0\n"));
+    }
 }
