@@ -7,10 +7,10 @@
 
 ### Native metrics parity
 
-- [ ] **NMET-01**: Native `/metrics` renders `postoffice_sender_events_total` with the same labels as the Python engine
-- [ ] **NMET-02**: Native `/metrics` renders `postoffice_routing_duration_seconds` (histogram) and `postoffice_inflight_messages` (gauge)
-- [ ] **NMET-03**: `PostOffice(use_native_engine=True)` starts the native metrics/health server, and `set_metrics_port` applies to it
-- [ ] **NMET-04**: A conformance/shadow check asserts Python and native expose the same metric names and label sets
+- [x] **NMET-01**: Native `/metrics` renders `postoffice_sender_events_total` with the same labels as the Python engine
+- [x] **NMET-02**: Native `/metrics` renders `postoffice_routing_duration_seconds` (histogram) and `postoffice_inflight_messages` (gauge)
+- [x] **NMET-03**: `PostOffice(use_native_engine=True)` starts the native metrics/health server, and `set_metrics_port` applies to it
+- [x] **NMET-04**: A conformance/shadow check asserts Python and native expose the same metric names and label sets
 
 ### OpenTelemetry export
 
@@ -47,10 +47,10 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| NMET-01 | Phase 9 | Pending |
-| NMET-02 | Phase 9 | Pending |
-| NMET-03 | Phase 9 | Pending |
-| NMET-04 | Phase 9 | Pending |
+| NMET-01 | Phase 9 | Complete |
+| NMET-02 | Phase 9 | Complete |
+| NMET-03 | Phase 9 | Complete |
+| NMET-04 | Phase 9 | Complete |
 | OTEL-01 | Phase 10 | Pending |
 | OTEL-06 | Phase 10 | Pending |
 | OTEL-02 | Phase 11 | Pending |

@@ -69,7 +69,7 @@
 
 **Milestone Goal:** Make PostOffice observable through OpenTelemetry, with the Python and native engines exporting the same signals (metrics, traces, logs) over OTLP, off by default and never in the routing hot path.
 
-- [ ] **Phase 9: Native Metrics Parity** - Native `/metrics` matches the Python metric set and `PostOffice` starts the native metrics server
+- [x] **Phase 9: Native Metrics Parity** - Native `/metrics` matches the Python metric set and `PostOffice` starts the native metrics server (completed 2026-11-17)
 - [ ] **Phase 10: Python OTLP Metrics Export & Safety Gates** - Opt-in OTLP/HTTP metrics from the Python engine with bounded, non-blocking export
 - [ ] **Phase 11: Native OTLP Metrics Export** - Native engine exports the same metrics over OTLP/HTTP with no new Rust dependencies
 - [ ] **Phase 12: Distributed Tracing & Context Propagation** - Per-message spans in both engines with W3C `traceparent` carried across every protocol hop
@@ -79,6 +79,7 @@
 **Deferred by design (not mapped to any phase):** `RTEL-01` — recognizer-telemetry integration contract. Scope is TBD until the repo is supplied; tracked as a future requirement in `REQUIREMENTS.md`.
 
 #### Phase 9: Native Metrics Parity
+
 **Goal**: Native-engine deployments expose the same Prometheus metric series as the Python engine, served by a metrics server that `PostOffice` starts itself.
 **Depends on**: Nothing in this milestone (builds on shipped v3.1)
 **Requirements**: NMET-01, NMET-02, NMET-03, NMET-04
@@ -87,15 +88,17 @@
   2. The same native scrape shows `postoffice_routing_duration_seconds` as a histogram (bucket, sum, and count series) and `postoffice_inflight_messages` as a gauge that rises while messages are in flight and returns to its idle value once drained.
   3. Constructing `PostOffice(use_native_engine=True)` brings up the native metrics/health server with no extra wiring, and `set_metrics_port` moves that server to the requested port.
   4. A conformance/shadow check fails whenever Python and native differ in exposed metric names or label sets, and passes on the shipped build.
-**Plans:** 4 plans
+
+**Plans:** 4/4 plans complete
 
 Plans:
-- [ ] 09-01-PLAN.md — Tracer + native sender_events, duration histogram, inflight gauge, route wrapper (NMET-01, NMET-02)
-- [ ] 09-02-PLAN.md — Native metrics server lifecycle on PostOffice: start/stop/reset, set_metrics_port move, bind failure (NMET-03)
-- [ ] 09-03-PLAN.md — Python-vs-native metric shape parity helper, standalone test, ShadowHarness divergence flag (NMET-04)
-- [ ] 09-04-PLAN.md — Docs, CHANGELOG, and phase gate incl. edge profile budget (NMET-01..04)
+- [x] 09-01-PLAN.md — Tracer + native sender_events, duration histogram, inflight gauge, route wrapper (NMET-01, NMET-02)
+- [x] 09-02-PLAN.md — Native metrics server lifecycle on PostOffice: start/stop/reset, set_metrics_port move, bind failure (NMET-03)
+- [x] 09-03-PLAN.md — Python-vs-native metric shape parity helper, standalone test, ShadowHarness divergence flag (NMET-04)
+- [x] 09-04-PLAN.md — Docs, CHANGELOG, and phase gate incl. edge profile budget (NMET-01..04)
 
 #### Phase 10: Python OTLP Metrics Export & Safety Gates
+
 **Goal**: Operators can opt in to OTLP/HTTP metrics export from the Python engine using standard `OTEL_*` settings, with a guarantee that the exporter can never stall or drop routing traffic. The bounded, drop-oldest export pipeline built here is the shared safety gate reused by every later signal.
 **Depends on**: Phase 9 (defines the canonical metric/label set both engines export)
 **Requirements**: OTEL-01, OTEL-06
@@ -104,9 +107,11 @@ Plans:
   2. Setting standard `OTEL_*` environment variables (endpoint, service name, resource attributes, export interval) makes the existing PostOffice metrics arrive at an OTLP/HTTP collector with the same names and labels as the Prometheus output.
   3. With the collector down, unreachable, or slow, routing throughput and upstream acknowledgements are unaffected, and the export buffer stays bounded, discarding the oldest data first.
   4. When the collector comes back, export resumes without restarting the worker.
+
 **Plans**: TBD
 
 #### Phase 11: Native OTLP Metrics Export
+
 **Goal**: Native-engine workers export the same metrics over OTLP/HTTP as the Python engine, without growing the edge footprint past its budget.
 **Depends on**: Phase 9 (native metric set), Phase 10 (`OTEL_*` configuration conventions and safety gates)
 **Requirements**: OTEL-02
@@ -114,9 +119,11 @@ Plans:
   1. A native worker pointed at an OTLP/HTTP collector via the same `OTEL_*` settings delivers the same metric names and label sets that the Python engine delivers for equivalent traffic.
   2. `native/libpostoffice` builds with no new third-party Rust dependencies, and `scripts/verify_edge_profile.py` still passes the edge size and memory budget.
   3. Native export is off by default; with the collector down, native routing and acknowledgements are unaffected and the native export buffer stays bounded, drop-oldest (same gate as Phase 10).
+
 **Plans**: TBD
 
 #### Phase 12: Distributed Tracing & Context Propagation
+
 **Goal**: A single message's journey through the mesh, across engines and protocol hops, appears as one connected trace with no payload content leaked.
 **Depends on**: Phase 10, Phase 11 (export pipelines in both engines)
 **Requirements**: OTEL-03, OTEL-04
@@ -126,9 +133,11 @@ Plans:
   3. A message relayed across multiple hops (for example MQTT to Kafka to AMQP) shows up in the collector as one trace ID with correct parent/child links.
   4. Messages with no `traceparent`, a malformed one, or an ingress protocol with no header carrier start a new trace and are still routed and acknowledged normally.
   5. Tracing is off by default, and a collector outage never blocks or drops routing (same gate as Phase 10).
+
 **Plans**: TBD
 
 #### Phase 13: OTLP Logs & DLQ Event Export
+
 **Goal**: Operators can find structured logs and DLQ events in their OTel backend, joined to the originating message's trace by trace ID.
 **Depends on**: Phase 12 (trace and span IDs to correlate against)
 **Requirements**: OTEL-05
@@ -137,9 +146,11 @@ Plans:
   2. A log record emitted while a message is being routed carries that message's trace ID and span ID, so an operator can jump from a trace to its logs.
   3. A message sent to the DLQ produces an OTLP log event identifying the failure reason, route, and broker, correlated to the message's trace.
   4. Log export is off by default, and a collector outage never blocks or drops routing (same gate as Phase 10).
+
 **Plans**: TBD
 
 #### Phase 14: Control Plane Runtime Config & Route-Filter Validation
+
 **Goal**: Operators can turn on and tune OTel export across the fleet from the ControlPlane without restarts, and get immediate feedback at admin time when a route filter is invalid.
 **Depends on**: Phase 13 (all export signals exist to be configured at runtime)
 **Requirements**: OTEL-07, CPL-01, CPL-02
@@ -148,6 +159,7 @@ Plans:
   2. Changing or disabling OTel export through the ControlPlane takes effect on running workers; an unsigned or tampered config event is rejected and leaves the current configuration unchanged.
   3. `ControlPlane.add_route` with an invalid `filter` spec raises `ValueError` at the call and publishes nothing to Redis, while a valid filter is accepted.
   4. `scripts/admin.py` and the user guide each contain a working route-filter example an operator can copy.
+
 **Plans**: TBD
 
 ## Progress
@@ -164,7 +176,7 @@ Plans:
 | 8. Backpressure, Circuit Breakers & Hot-Reload | v2.1 | 2/2 | Complete | 2026-10-18 |
 | Remediation D1-D11 + Native Phases 0-5 | v3.0 | 20/20 slices | Complete | 2026-11-05 |
 | Tracks 1-4 (SDK, Edge, Soak, FLT-01/ADPT-01) | v3.1 | 4/4 tracks | Complete | 2026-11-08 |
-| 9. Native Metrics Parity | v3.2 | 0/TBD | Not started | - |
+| 9. Native Metrics Parity | v3.2 | 4/4 | Complete    | 2026-11-17 |
 | 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 0/TBD | Not started | - |
 | 11. Native OTLP Metrics Export | v3.2 | 0/TBD | Not started | - |
 | 12. Distributed Tracing & Context Propagation | v3.2 | 0/TBD | Not started | - |
@@ -174,6 +186,7 @@ Plans:
 ## Backlog
 
 ### Phase 999.1: Raft / HA control plane (future)
+
 **Goal**: Captured for future planning — highly available, consensus-backed (Raft) control plane replacing the single Redis-backed coordinator.
 **Requirements**: TBD
 **Plans**: 0 plans
