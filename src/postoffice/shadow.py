@@ -3,18 +3,20 @@
 Runs the Python Data Plane (`Router`) and the Native Rust Data Plane (`NativeEngine`)
 side-by-side on mirrored control-plane events and ingress message streams,
 diffing egress envelopes (`target_broker`, `topic`, `payload_hex`, `kwargs`),
-acknowledgement decisions (`acked`, `nacked`, `requeue`), DLQ envelopes, and
-Prometheus metrics counters.
+acknowledgement decisions (`acked`, `nacked`, `requeue`), and DLQ envelopes.
+At the end of `run_soak` the Prometheus exposition shape (metric names, types,
+and label sets) of both engines is diffed as well.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from postoffice.dlq import BudgetedDlq
 from postoffice.ingress.firewall import Firewall
+from postoffice.metrics_parity import ShapeDiff, diff_metric_shapes
 from postoffice.native import NativeEngine
 from postoffice.router import Router
 
@@ -309,8 +311,21 @@ class ShadowHarness:
 
         return diffs
 
+    def metrics_diffs(self, require_populated: Iterable[str] = ()) -> List[ShapeDiff]:
+        """Diffs the Python and native Prometheus exposition shapes (names, types, labels)."""
+        return diff_metric_shapes(
+            self.py_router.metrics.get_metrics_text(),
+            self.native.metrics_text(),
+            require_populated,
+        )
+
     def run_soak(self, messages: Sequence[Dict[str, Any]]) -> ShadowReport:
-        """Runs a sequence of messages through `step()` and aggregates a `ShadowReport`."""
+        """Runs a sequence of messages through `step()` and aggregates a `ShadowReport`.
+
+        After the message loop the metrics exposition shape is diffed once; each
+        divergence becomes a `ShadowDiff` with index -1 and field
+        `metrics:<family>:<kind>`.
+        """
         all_diffs: List[ShadowDiff] = []
         for msg in messages:
             step_diffs = self.step(
@@ -322,4 +337,8 @@ class ShadowHarness:
                 egress_failures=msg.get("egress_failures"),
             )
             all_diffs.extend(step_diffs)
+        for md in self.metrics_diffs():
+            all_diffs.append(
+                ShadowDiff(-1, f"metrics:{md.family}:{md.kind}", md.python, md.native)
+            )
         return ShadowReport(total_messages=len(messages), diffs=all_diffs)
