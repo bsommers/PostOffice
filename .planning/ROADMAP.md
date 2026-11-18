@@ -108,7 +108,14 @@ Plans:
   3. With the collector down, unreachable, or slow, routing throughput and upstream acknowledgements are unaffected, and the export buffer stays bounded, discarding the oldest data first.
   4. When the collector comes back, export resumes without restarting the worker.
 
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 10-01-PLAN.md — Tracer: PostOffice.start() with OTEL env delivers a counter to a fake OTLP collector; off-by-default lifecycle guards (OTEL-01, OTEL-06)
+- [ ] 10-02-PLAN.md — Complete OTEL_* env parsing/validation/redaction and config-to-wire tests (OTEL-01)
+- [ ] 10-03-PLAN.md — Gauge and histogram OTLP conversion plus Prometheus-parity tests (OTEL-01)
+- [ ] 10-04-PLAN.md — Bounded drop-oldest queue (batches + bytes), send classification, backoff/recovery, lazy dropped counter (OTEL-06)
+- [ ] 10-05-PLAN.md — Facade-level outage safety tests, docs, CHANGELOG and phase gate (OTEL-01, OTEL-06)
 
 #### Phase 11: Native OTLP Metrics Export
 
@@ -177,7 +184,7 @@ Plans:
 | Remediation D1-D11 + Native Phases 0-5 | v3.0 | 20/20 slices | Complete | 2026-11-05 |
 | Tracks 1-4 (SDK, Edge, Soak, FLT-01/ADPT-01) | v3.1 | 4/4 tracks | Complete | 2026-11-08 |
 | 9. Native Metrics Parity | v3.2 | 4/4 | Complete    | 2026-11-17 |
-| 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 0/TBD | Not started | - |
+| 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 0/5 | Planned | - |
 | 11. Native OTLP Metrics Export | v3.2 | 0/TBD | Not started | - |
 | 12. Distributed Tracing & Context Propagation | v3.2 | 0/TBD | Not started | - |
 | 13. OTLP Logs & DLQ Event Export | v3.2 | 0/TBD | Not started | - |
