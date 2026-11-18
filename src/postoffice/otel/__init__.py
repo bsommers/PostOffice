@@ -50,6 +50,12 @@ class MetricsExporter:
     def consecutive_failures(self) -> int:
         return self._worker.consecutive_failures if self._worker is not None else 0
 
+    @property
+    def queue_depth(self) -> int:
+        """Current number of batches waiting in the export queue (0 when not running)."""
+        queue = self._queue
+        return len(queue) if queue is not None else 0
+
     def _on_drop(self, signal: str, n: int) -> None:
         logger.debug("OTLP %s batches dropped: %d", signal, n)
         try:
@@ -100,3 +106,4 @@ class MetricsExporter:
             return
         worker.stop()
         self._worker = None
+        self._queue = None
