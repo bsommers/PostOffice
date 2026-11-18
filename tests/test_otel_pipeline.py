@@ -434,5 +434,267 @@ class SenderMockTests(unittest.TestCase):
             self.assertNotIn(leak, joined.replace("sentinel", ""))
 
 
+class _Rng:
+    def __init__(self, upper):
+        self.upper = upper
+
+    def uniform(self, a, b):
+        return b if self.upper else a
+
+
+class BackoffTests(unittest.TestCase):
+    def test_exponential_bases_and_cap(self):
+        for failures, base in ((1, 1.0), (2, 2.0), (3, 4.0), (8, 60.0)):
+            hi = pipeline.compute_backoff(failures, 1.0, 60.0, _Rng(True))
+            lo = pipeline.compute_backoff(failures, 1.0, 60.0, _Rng(False))
+            self.assertAlmostEqual(hi, base)
+            self.assertAlmostEqual(lo, base / 2)
+
+    def test_real_rng_stays_in_equal_jitter_range(self):
+        import random
+
+        rng = random.Random(7)
+        for _ in range(200):
+            d = pipeline.compute_backoff(3, 1.0, 60.0, rng)
+            self.assertGreaterEqual(d, 2.0)
+            self.assertLessEqual(d, 4.0)
+
+    def test_huge_failure_count_does_not_overflow(self):
+        self.assertAlmostEqual(pipeline.compute_backoff(1000, 1.0, 60.0, _Rng(True)), 60.0)
+
+    def test_retry_after_honored_and_clamped(self):
+        self.assertEqual(pipeline.compute_backoff(5, 1.0, 60.0, _Rng(True), retry_after=3), 3.0)
+        self.assertEqual(pipeline.compute_backoff(5, 1.0, 60.0, _Rng(True), retry_after=500), 60.0)
+        self.assertEqual(pipeline.compute_backoff(5, 1.0, 60.0, _Rng(True), retry_after=0), 0.0)
+        self.assertEqual(pipeline.compute_backoff(5, 1.0, 60.0, _Rng(True), retry_after=-4), 0.0)
+
+
+class _ScriptedSender:
+    """Stub sender returning scripted SendResults (then ``ok``) or raising scripted exceptions."""
+
+    def __init__(self, script=()):
+        self.script = list(script)
+        self.calls = 0
+        self.payloads = []
+
+    def post(self, payload):
+        self.calls += 1
+        self.payloads.append(payload)
+        if self.script:
+            item = self.script.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return pipeline.SendResult("ok")
+
+
+class _BlockingSender:
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def post(self, payload):
+        self.entered.set()
+        self.release.wait(10)
+        return pipeline.SendResult("ok")
+
+
+class WorkerOutageTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = FakeOtlpCollector().start()
+        self.addCleanup(self.collector.stop)
+        self.drops = []
+        self._dlock = threading.Lock()
+
+    def on_drop(self, signal, n):
+        with self._dlock:
+            self.drops.append(n)
+
+    def dropped(self):
+        with self._dlock:
+            return sum(self.drops)
+
+    def make(self, *, maxlen=5, timeout_s=1.0, produce=None, interval_s=0.02, sender=None,
+             backoff_initial=0.02, backoff_max=0.05):
+        queue = pipeline.BoundedExportQueue("metrics", maxlen=maxlen, on_drop=self.on_drop)
+        sender = sender or pipeline.OtlpHttpSender(self.collector.url + "/v1/metrics", {}, timeout_s)
+        worker = pipeline.ExportWorker(
+            "metrics", queue, sender, produce=produce, interval_s=interval_s,
+            backoff_initial=backoff_initial, backoff_max=backoff_max,
+        )
+        self.addCleanup(worker.stop)
+        return queue, worker
+
+    @staticmethod
+    def tagged():
+        counter = iter(range(1, 10_000_000))
+        return lambda: json.dumps({"tag": next(counter)}).encode()
+
+    def test_bounded_under_outage_keeps_newest(self):
+        self.collector.set_mode("down")
+        queue, worker = self.make(produce=self.tagged())
+        worker.start()
+        self.assertTrue(wait_until(lambda: self.dropped() > 0, timeout=5))
+        time.sleep(0.2)
+        self.assertLessEqual(len(queue), 5)
+        self.assertGreater(self.dropped(), 0)
+        self.assertGreater(queue.peek()[0], 1)
+        self.assertGreaterEqual(worker.consecutive_failures, 1)
+
+    def test_recovery_without_restart_is_fifo(self):
+        self.collector.set_mode("down")
+        queue, worker = self.make(produce=self.tagged())
+        worker.start()
+        thread, ident = worker._thread, worker._thread.ident
+        self.assertTrue(wait_until(lambda: self.dropped() > 0, timeout=5))
+        self.collector.set_mode("ok")
+        self.assertTrue(self.collector.wait_for_requests(3, timeout=3))
+        tags = [r.json["tag"] for r in list(self.collector.requests)]
+        self.assertEqual(tags, sorted(tags))
+        self.assertGreater(tags[0], 1)
+        self.assertTrue(wait_until(lambda: worker.consecutive_failures == 0, timeout=3))
+        self.assertIs(worker._thread, thread)
+        self.assertEqual(worker._thread.ident, ident)
+        self.assertTrue(worker.is_alive)
+
+    def test_non_retryable_does_not_wedge(self):
+        self.collector.set_response(400)
+        queue, worker = self.make(maxlen=50, produce=self.tagged())
+        worker.start()
+        self.assertTrue(self.collector.wait_for_requests(3, timeout=3))
+        self.assertTrue(wait_until(lambda: self.dropped() >= 2, timeout=3))
+        self.assertLessEqual(len(queue), 3)
+        self.assertEqual(worker.consecutive_failures, 0)
+        self.collector.set_response(200)
+        self.collector.clear()
+        self.assertTrue(self.collector.wait_for_requests(2, timeout=3))
+
+    def test_retry_after_honored(self):
+        self.collector.set_response(503, headers={"Retry-After": "1"})
+        queue, worker = self.make(maxlen=50, produce=self.tagged(), backoff_max=60.0)
+        times = []
+        orig = worker._sender.post
+
+        def timed(payload):
+            times.append(time.monotonic())
+            return orig(payload)
+
+        worker._sender.post = timed
+        worker.start()
+        self.assertTrue(wait_until(lambda: len(times) >= 2, timeout=4))
+        self.assertGreaterEqual(times[1] - times[0], 0.9)
+
+    def test_slow_collector_records_failures_and_offer_stays_fast(self):
+        self.collector.set_mode("slow")
+        self.collector.set_delay(0.6)
+        queue, worker = self.make(timeout_s=0.1, produce=self.tagged())
+        worker.start()
+        self.assertTrue(wait_until(lambda: worker.consecutive_failures >= 1, timeout=3))
+        start = time.monotonic()
+        for _ in range(100):
+            queue.offer(b"x")
+        self.assertLess(time.monotonic() - start, 0.5)
+
+    def test_stuck_send_never_blocks_producers_and_stop_is_bounded(self):
+        blocker = _BlockingSender()
+        queue, worker = self.make(maxlen=2048, sender=blocker)
+        queue.offer(b"first")
+        worker.start()
+        self.assertTrue(blocker.entered.wait(3))
+        start = time.monotonic()
+        for i in range(1000):
+            queue.offer(b"p%d" % i)
+        self.assertLess(time.monotonic() - start, 0.5)
+        start = time.monotonic()
+        with self.assertLogs("postoffice.otel", level="WARNING"):
+            worker.stop(join_timeout=0.2)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertTrue(worker.is_alive)
+        blocker.release.set()
+        self.assertTrue(wait_until(lambda: not worker.is_alive, timeout=3))
+
+    def test_idle_stop_is_prompt_and_idempotent(self):
+        queue, worker = self.make()
+        worker.start()
+        time.sleep(0.05)
+        start = time.monotonic()
+        worker.stop()
+        self.assertLess(time.monotonic() - start, 0.5)
+        self.assertFalse(worker.is_alive)
+        worker.stop()
+        self.collector.clear()
+        queue.offer(b"{}")
+        time.sleep(0.2)
+        self.assertEqual(len(self.collector.requests), 0)
+
+    def test_thread_is_named_daemon(self):
+        queue, worker = self.make()
+        worker.start()
+        self.assertTrue(worker._thread.daemon)
+        self.assertEqual(worker._thread.name, "postoffice-otel-metrics")
+
+
+class WorkerResilienceTests(unittest.TestCase):
+    def make(self, sender, *, produce=None, interval_s=0.01):
+        queue = pipeline.BoundedExportQueue("metrics", maxlen=10)
+        worker = pipeline.ExportWorker(
+            "metrics", queue, sender, produce=produce, interval_s=interval_s,
+            backoff_initial=0.01, backoff_max=0.02,
+        )
+        self.addCleanup(worker.stop)
+        return queue, worker
+
+    def test_produce_exception_does_not_kill_thread(self):
+        calls = []
+
+        def produce():
+            calls.append(1)
+            if len(calls) < 3:
+                raise RuntimeError("snapshot boom")
+            return b"{}"
+
+        sender = _ScriptedSender()
+        queue, worker = self.make(sender, produce=produce)
+        worker.start()
+        self.assertTrue(wait_until(lambda: sender.calls >= 1, timeout=3))
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertTrue(worker.is_alive)
+
+    def test_sender_exception_is_retry(self):
+        sender = _ScriptedSender([RuntimeError("post boom")])
+        queue, worker = self.make(sender)
+        queue.offer(b"{}")
+        worker.start()
+        self.assertTrue(wait_until(lambda: len(queue) == 0, timeout=3))
+        self.assertGreaterEqual(sender.calls, 2)
+        self.assertTrue(worker.is_alive)
+
+    def test_log_policy_warning_then_debug_then_info(self):
+        retry = pipeline.SendResult("retry", detail="ConnectionRefusedError")
+        sender = _ScriptedSender([retry, retry, retry])
+        queue, worker = self.make(sender)
+        queue.offer(b"{}")
+        with self.assertLogs("postoffice.otel", level="DEBUG") as cm:
+            worker.start()
+            self.assertTrue(wait_until(lambda: len(queue) == 0, timeout=3))
+            worker.stop()
+        levels = [r.levelname for r in cm.records if "send" in r.getMessage().lower()
+                  or "recover" in r.getMessage().lower() or "resum" in r.getMessage().lower()]
+        self.assertEqual(levels.count("WARNING"), 1)
+        self.assertEqual(levels[0], "WARNING")
+        self.assertGreaterEqual(levels.count("DEBUG"), 2)
+        self.assertEqual(levels.count("INFO"), 1)
+        self.assertEqual(levels[-1], "INFO")
+
+    def test_failures_reset_after_collector_answers(self):
+        retry = pipeline.SendResult("retry", detail="x")
+        sender = _ScriptedSender([retry, retry, pipeline.SendResult("drop", detail="HTTP 400")])
+        queue, worker = self.make(sender)
+        queue.offer(b"{}")
+        worker.start()
+        self.assertTrue(wait_until(lambda: len(queue) == 0, timeout=3))
+        self.assertEqual(worker.consecutive_failures, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

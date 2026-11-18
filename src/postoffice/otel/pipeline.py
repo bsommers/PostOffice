@@ -7,6 +7,7 @@ import collections
 import http.client
 import json
 import logging
+import random
 import re
 import ssl
 import threading
@@ -217,6 +218,14 @@ def _sanitize(text, limit: int) -> str:
     return "".join(" " if (ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) < 0xA0) else c for c in text)
 
 
+def compute_backoff(failures: int, initial: float, maximum: float, rng, retry_after: Optional[float] = None) -> float:
+    """Delay before the next attempt: Retry-After (clamped) or capped exponential with equal jitter."""
+    if retry_after is not None:
+        return max(0.0, min(float(retry_after), maximum))
+    base = min(maximum, initial * (2 ** min(max(failures, 1) - 1, 30)))
+    return base / 2 + rng.uniform(0, base / 2)
+
+
 class ExportWorker:
     """Daemon thread that periodically produces payloads and drains the queue to the sender."""
 
@@ -239,7 +248,7 @@ class ExportWorker:
         self._interval_s = interval_s
         self._backoff_initial = DEFAULT_BACKOFF_INITIAL if backoff_initial is None else backoff_initial
         self._backoff_max = DEFAULT_BACKOFF_MAX if backoff_max is None else backoff_max
-        self._rng = rng
+        self._rng = rng if rng is not None else random.Random()
         self._idle_poll = IDLE_POLL_S
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -294,19 +303,33 @@ class ExportWorker:
                     if head is None:
                         break
                     seq, payload = head
-                    result = self._sender.post(payload)
-                    if result.outcome == "ok":
-                        self._queue.discard(seq)
-                        self.consecutive_failures = 0
-                    elif result.outcome == "drop":
-                        self._queue.discard(seq)
-                        self._queue.note_dropped()
-                        logger.warning("OTLP %s batch dropped (%s)", self.signal, result.detail)
-                    else:
+                    try:
+                        result = self._sender.post(payload)
+                    except Exception as exc:
+                        result = SendResult("retry", detail=type(exc).__name__)
+                    if self._stop_event.is_set():
+                        if result.outcome == "ok":
+                            self._queue.discard(seq)
+                        return
+                    if result.outcome == "retry":
                         self.consecutive_failures += 1
-                        next_send = time.monotonic() + self._backoff_initial
-                        logger.debug("OTLP %s send failed (%s)", self.signal, result.detail)
+                        delay = compute_backoff(
+                            self.consecutive_failures, self._backoff_initial, self._backoff_max,
+                            self._rng, result.retry_after,
+                        )
+                        next_send = time.monotonic() + delay
+                        level = logging.WARNING if self.consecutive_failures == 1 else logging.DEBUG
+                        logger.log(level, "OTLP %s send failed (%s), retry in %.1fs", self.signal,
+                                   _sanitize(result.detail, 80), delay)
                         break
+                    if self.consecutive_failures:
+                        logger.info("OTLP %s export recovered after %d failed attempt(s)",
+                                    self.signal, self.consecutive_failures)
+                    self.consecutive_failures = 0
+                    self._queue.discard(seq)
+                    if result.outcome == "drop":
+                        self._queue.note_dropped()
+                        logger.warning("OTLP %s batch dropped (%s)", self.signal, _sanitize(result.detail, 80))
                 now = time.monotonic()
                 deadlines = [self._idle_poll]
                 if self._produce is not None and self._interval_s is not None:
