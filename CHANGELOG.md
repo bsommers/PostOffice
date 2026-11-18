@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Python OTLP Metrics Export & Safety Gates (Phase 10):**
+  - `OTEL-01`: opt-in OTLP/HTTP JSON export of the Prometheus registry (counters, gauges, histograms with identical names and labels), configured by the standard `OTEL_*` environment variables and started by `PostOffice.start()`; stdlib only, in [`src/postoffice/otel/`](src/postoffice/otel/). See [Observability & DLQ](docs/user-guide/observability-and-dlq.md#opentelemetry-otlp-metrics-export).
+  - `OTEL-06`: off by default; bounded drop-oldest export queue (batches and bytes), capped jittered backoff, automatic recovery without restart, lazily created `postoffice_otel_dropped_total`; a down, erroring or slow collector never blocks or loses routing and acks (`tests/test_otel_lifecycle.py`).
+  - No new pip dependency.
 - **Native Metrics Parity (Phase 9):**
   - `NMET-01`: `postoffice_sender_events_total` rendered natively by [`native/libpostoffice/src/engine.rs`](native/libpostoffice/src/engine.rs) with the same labels as the Python engine.
   - `NMET-02`: native `postoffice_routing_duration_seconds` histogram (Prometheus default buckets) and route-scoped `postoffice_inflight_messages` gauge.

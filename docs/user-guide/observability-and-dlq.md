@@ -13,6 +13,13 @@ PostOffice provides enterprise-grade observability and failure isolation via Pro
   - [Native Engine Metrics Server](#native-engine-metrics-server)
   - [Metric Parity Between Engines](#metric-parity-between-engines)
   - [Scraping via Prometheus / OpenTelemetry](#scraping-via-prometheus--opentelemetry)
+- [OpenTelemetry (OTLP) Metrics Export](#opentelemetry-otlp-metrics-export)
+  - [Enabling Export](#enabling-export)
+  - [Environment Variables](#environment-variables)
+  - [What Is Exported](#what-is-exported)
+  - [Safety Guarantees](#safety-guarantees)
+  - [Operational Notes](#operational-notes)
+  - [Troubleshooting and Security](#troubleshooting-and-security)
 - [Dead Letter Queue (DLQ) Routing](#dead-letter-queue-dlq-routing)
   - [Global Default vs. Per-Route DLQ](#global-default-vs-per-route-dlq)
   - [Structured Forensic JSON Envelope](#structured-forensic-json-envelope)
@@ -39,6 +46,7 @@ PostOffice embeds Prometheus instrumentation via `MetricsManager`, providing rea
 | `postoffice_sender_events_total` | Counter | `source_broker`, `category` | Problem events attributed to senders. |
 | `postoffice_inflight_messages` | Gauge | `source_broker` | Accepted messages not yet acknowledged. The engines differ: the Python engine reports leases for sources with `set_inflight_limit` until ack/nack. The native engine is route-scoped: it counts a message from entry to exit of `route()` and emits a `0.0` series for every accepted source. Because scrapes serialise with routing, the native value reads as an idle/presence indicator rather than a queue depth. |
 | `postoffice_circuit_breaker_state` | Gauge | `target_broker` | Current state of per-broker egress circuit breaker (`0` = `CLOSED`, `1` = `OPEN`, `2` = `HALF_OPEN`). |
+| `postoffice_otel_dropped_total` | Counter | `signal` | Telemetry batches dropped before delivery to the OTLP collector (export queue overflow or a non-retryable collector response). Created lazily: it exists only once OTLP export has started on the Python engine. Without OTEL configuration the family is absent and `/metrics` is unchanged. See [OpenTelemetry (OTLP) Metrics Export](#opentelemetry-otlp-metrics-export). |
 
 ### Enabling the HTTP Scraping Endpoint
 
@@ -120,6 +128,88 @@ postoffice_routing_duration_seconds_bucket{le="+Inf",source_broker="mqtt_local"}
 postoffice_routing_duration_seconds_sum{source_broker="mqtt_local"} 8.52
 postoffice_routing_duration_seconds_count{source_broker="mqtt_local"} 14205.0
 ```
+
+---
+
+## OpenTelemetry (OTLP) Metrics Export
+
+The Python engine can push the same metrics that `/metrics` serves to any OTLP/HTTP collector. Export is opt-in, off by default and configured only through the standard `OTEL_*` environment variables (there is no Python API or Control Plane setting for it). It uses OTLP/HTTP with JSON encoding and the standard library only, so it adds no pip dependency and imports no OpenTelemetry SDK. The code lives in `src/postoffice/otel/`.
+
+### Enabling Export
+
+Set an endpoint before `po.start()`; nothing is started or connected without one:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://collector.example.com:4318"
+export OTEL_SERVICE_NAME="postoffice-worker"
+export OTEL_RESOURCE_ATTRIBUTES="deployment.environment=prod,service.instance.id=worker-1"
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20<token>"
+export OTEL_METRIC_EXPORT_INTERVAL=15000
+PYTHONPATH=src python src/postoffice/worker.py
+```
+
+Embedded applications need no code change: `PostOffice.start()` reads the environment and starts the exporter, `stop()` and `reset()` stop it. The `PostOffice` constructor starts nothing.
+
+### Environment Variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (export off) | Base collector URL (`http://` or `https://`). `/v1/metrics` is appended to it. |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | unset | Full metrics URL, used as-is (no path appended). Takes precedence over the generic endpoint. |
+| `OTEL_SDK_DISABLED` | unset | `true` disables export even when an endpoint is set. |
+| `OTEL_SERVICE_NAME` | `postoffice` | Value of the `service.name` resource attribute. Takes precedence over `service.name` in `OTEL_RESOURCE_ATTRIBUTES`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | unset | Comma-separated `key=value` resource attributes (percent-decoded). `telemetry.sdk.language` defaults to `python`. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | unset | Comma-separated `key=value` request headers (values percent-decoded), for example an `authorization` header. |
+| `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | unset | Same format; overrides `OTEL_EXPORTER_OTLP_HEADERS` per header name (case-insensitive). |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | Export interval in milliseconds. Must be a positive integer, otherwise export is disabled with a warning. |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `5000` | Per-request timeout in milliseconds, applied to connect, send and read. An invalid value logs a warning and the default is used. |
+| `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` | unset | Same, overriding `OTEL_EXPORTER_OTLP_TIMEOUT`. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | unset | `http/json` or `http/protobuf` are accepted, but the body is always JSON. `grpc` is rejected: a warning is logged and export is disabled. Any other value logs a warning and JSON is sent. |
+| `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | unset | Same, overriding `OTEL_EXPORTER_OTLP_PROTOCOL`. |
+
+Invalid configuration (bad URL scheme or port, credentials in the URL, a non-numeric interval, `grpc`) logs one warning and leaves export off; it never raises and never stops routing. Header and resource-attribute entries that are malformed, contain control characters or use a reserved header name (`Content-Type`, `Content-Length`, `Host`, `Connection`, `Transfer-Encoding`) are skipped with a warning that names only the position, never the value. At most 64 entries of at most 4096 characters are read per list.
+
+### What Is Exported
+
+The exporter reads the existing Prometheus registry once per interval, so nothing changes on the routing hot path. Metric names and label keys match `/metrics`:
+
+| Prometheus type | OTLP data |
+|---|---|
+| Counter | Monotonic cumulative Sum (names keep the `_total` suffix) |
+| Gauge | Gauge |
+| Histogram | Cumulative Histogram; the finite `le` values become explicit bounds and `+Inf` is implied |
+
+`_created` series are not exported as metrics; they supply the start time of the matching counter. `postoffice_otel_dropped_total` appears in the export as soon as the exporter starts.
+
+### Safety Guarantees
+
+A slow, failing or absent collector cannot slow, block or lose routing or upstream acknowledgements:
+
+- One daemon thread (`postoffice-otel-metrics`) does all network I/O. Routing and ack callbacks never touch the export queue or a socket.
+- The export queue holds at most 2048 batches and about 16 MiB. When it is full the oldest batch is dropped first, and each drop increments `postoffice_otel_dropped_total{signal="metrics"}`.
+- Every request has a 5 second timeout by default (see `OTEL_EXPORTER_OTLP_TIMEOUT`). Redirects are not followed, and https connections verify certificates and host names.
+- Connection errors, timeouts and HTTP 429, 502, 503 and 504 are retried with exponential backoff (1 second initial, jittered, capped at 60 seconds); an integer `Retry-After` is honored up to that cap. Any other error status drops the batch so one bad batch cannot block the queue.
+- Recovery is automatic: when the collector returns, the same worker thread resumes within roughly one backoff cap and replays retained snapshots oldest first. Counters and histograms are cumulative, so replay is safe and the collector sees a non-decreasing value.
+- `PostOffice.stop()` returns promptly and leaves no exporter thread, even when the collector is down.
+
+These guarantees are enforced by the facade-level `OutageSafetyTests` in `tests/test_otel_lifecycle.py` (stuck sender, throughput of at least half the no-exporter baseline with the collector down, returning 500 or 503, or slow, bounded queue, recovery without restart, prompt stop).
+
+### Operational Notes
+
+- Export starts in `PostOffice.start()` and stops in `stop()` and `reset()`. Starting twice does not create a second exporter.
+- The worker exports immediately when it starts and then once per interval.
+- There is no final flush at shutdown: up to one interval of data may not be exported.
+- With `use_native_engine=True` the Python exporter does not start.
+- JSON is the only encoding; a collector that accepts only protobuf is not supported.
+- Only metrics are exported. Runtime configuration through the Control Plane is not part of this feature.
+
+### Troubleshooting and Security
+
+- To confirm export, check that the collector receives `POST /v1/metrics` and that `postoffice_otel_dropped_total` stays flat. A rising value means the collector is unreachable, too slow, or rejecting batches.
+- Warnings you may see: `OTLP export disabled: ...` (configuration rejected, see the table above), `OTLP metrics send failed (...)` (collector unreachable or returning a retryable status), `OTLP metrics batch dropped (HTTP <status>)` (non-retryable response), and `OTLP collector ... partially rejected data` (the collector accepted the request but rejected some data points).
+- Prefer `https://` for any non-loopback collector.
+- Pass credentials only through `OTEL_EXPORTER_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`. Credentials embedded in the URL are rejected, and header values are never logged.
+- Label values such as broker and topic names are exported, so the collector must be a trusted destination.
 
 ---
 
