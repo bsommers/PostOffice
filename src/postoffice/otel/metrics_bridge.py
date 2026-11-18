@@ -1,7 +1,9 @@
 """Converts a ``prometheus_client`` registry snapshot into an OTLP/HTTP JSON metrics request.
 
 Counters become monotonic cumulative sums keeping their Prometheus names and label keys
-(``*_created`` samples feed the start time). Gauges and histograms are added in plan 10-03.
+(``*_created`` samples feed the start time). Gauges map to OTLP gauges and histograms to cumulative
+histograms with per-bucket counts (``+Inf`` bucket dropped from ``explicitBounds``); every int64 is a
+decimal string and non-finite points are skipped.
 """
 
 import json
@@ -22,46 +24,139 @@ def _seconds_to_ns(seconds: float) -> int:
     return int(seconds * 1e9)
 
 
+LabelKey = Tuple[Tuple[str, str], ...]
+
+
+def _label_key(labels: Mapping[str, str], drop: Tuple[str, ...] = ()) -> LabelKey:
+    return tuple(sorted((k, v) for k, v in labels.items() if k not in drop))
+
+
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _start_ns(created: Dict[LabelKey, float], key: LabelKey, now_ns: int, fallback_start_ns: int) -> int:
+    """Start time from the ``_created`` sample, else the exporter start; never later than ``now_ns``."""
+    start_ns = fallback_start_ns
+    value = created.get(key)
+    if value is not None and _finite(value):
+        start_ns = _seconds_to_ns(value)
+    return min(start_ns, now_ns)
+
+
+def _created_by_labels(family) -> Dict[LabelKey, float]:
+    return {
+        _label_key(s.labels): s.value for s in family.samples if s.name.endswith("_created")
+    }
+
+
 def _counter_metrics(family, now_ns: int, fallback_start_ns: int) -> List[Dict[str, Any]]:
-    created: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], float] = {}
-    values: Dict[Tuple[str, Tuple[Tuple[str, str], ...]], float] = {}
-    order: List[Tuple[str, Tuple[Tuple[str, str], ...]]] = []
+    created = _created_by_labels(family)
+    by_name: Dict[str, Dict[LabelKey, float]] = {}
     for sample in family.samples:
-        key = (sample.name, tuple(sorted(sample.labels.items())))
         if sample.name.endswith("_created"):
-            created[(sample.name[: -len("_created")] + "_total", key[1])] = sample.value
             continue
-        if key not in values:
-            order.append(key)
-        values[key] = sample.value
-    by_name: Dict[str, List[Dict[str, Any]]] = {}
-    for key in order:
-        name, labels = key
-        value = values[key]
-        if not math.isfinite(value):
-            continue
-        start_ns = fallback_start_ns
-        if key in created and math.isfinite(created[key]):
-            start_ns = _seconds_to_ns(created[key])
-        start_ns = min(start_ns, now_ns)
-        by_name.setdefault(name, []).append({
-            "attributes": _kv_list(dict(labels)),
-            "startTimeUnixNano": str(start_ns),
-            "timeUnixNano": str(now_ns),
-            "asDouble": float(value),
-        })
-    return [
+        by_name.setdefault(sample.name, {})[_label_key(sample.labels)] = sample.value
+    metrics = []
+    for name, series in by_name.items():
+        points = []
+        for key in sorted(series):
+            value = series[key]
+            if not _finite(value):
+                continue
+            points.append({
+                "attributes": _kv_list(dict(key)),
+                "startTimeUnixNano": str(_start_ns(created, key, now_ns, fallback_start_ns)),
+                "timeUnixNano": str(now_ns),
+                "asDouble": float(value),
+            })
+        if points:
+            metrics.append({
+                "name": name,
+                "sum": {
+                    "aggregationTemporality": AGGREGATION_TEMPORALITY_CUMULATIVE,
+                    "isMonotonic": True,
+                    "dataPoints": points,
+                },
+            })
+    return metrics
+
+
+def _gauge_metrics(family, now_ns: int) -> List[Dict[str, Any]]:
+    series: Dict[LabelKey, float] = {}
+    for sample in family.samples:
+        if sample.name == family.name:
+            series[_label_key(sample.labels)] = sample.value
+    points = [
         {
-            "name": name,
-            "sum": {
-                "aggregationTemporality": AGGREGATION_TEMPORALITY_CUMULATIVE,
-                "isMonotonic": True,
-                "dataPoints": points,
-            },
+            "attributes": _kv_list(dict(key)),
+            "timeUnixNano": str(now_ns),
+            "asDouble": float(series[key]),
         }
-        for name, points in by_name.items()
-        if points
+        for key in sorted(series)
+        if _finite(series[key])
     ]
+    if not points:
+        return []
+    return [{"name": family.name, "gauge": {"dataPoints": points}}]
+
+
+def _histogram_point(
+    key: LabelKey,
+    buckets: List[Tuple[float, float]],
+    total: Optional[float],
+    created: Dict[LabelKey, float],
+    now_ns: int,
+    fallback_start_ns: int,
+) -> Optional[Dict[str, Any]]:
+    """Builds one OTLP histogram data point; ``None`` when the series is unusable."""
+    if not buckets or total is None or not _finite(total):
+        return None
+    buckets = sorted(buckets, key=lambda item: item[0])
+    if buckets[-1][0] != math.inf or not all(_finite(c) for _, c in buckets):
+        return None
+    bounds = [bound for bound, _ in buckets[:-1]]
+    counts: List[int] = []
+    previous = 0
+    for _, cumulative in buckets:
+        cumulative = int(cumulative)
+        counts.append(max(cumulative - previous, 0))
+        previous = max(previous, cumulative)
+    return {
+        "attributes": _kv_list(dict(key)),
+        "startTimeUnixNano": str(_start_ns(created, key, now_ns, fallback_start_ns)),
+        "timeUnixNano": str(now_ns),
+        "count": str(sum(counts)),
+        "sum": float(total),
+        "bucketCounts": [str(c) for c in counts],
+        "explicitBounds": bounds,
+    }
+
+
+def _histogram_metrics(family, now_ns: int, fallback_start_ns: int) -> List[Dict[str, Any]]:
+    created = _created_by_labels(family)
+    buckets: Dict[LabelKey, List[Tuple[float, float]]] = {}
+    sums: Dict[LabelKey, float] = {}
+    for sample in family.samples:
+        if sample.name.endswith("_bucket"):
+            try:
+                bound = float(sample.labels["le"])
+            except (KeyError, ValueError):
+                continue
+            buckets.setdefault(_label_key(sample.labels, drop=("le",)), []).append((bound, sample.value))
+        elif sample.name.endswith("_sum"):
+            sums[_label_key(sample.labels)] = sample.value
+    points = []
+    for key in sorted(buckets):
+        point = _histogram_point(key, buckets[key], sums.get(key), created, now_ns, fallback_start_ns)
+        if point is not None:
+            points.append(point)
+    if not points:
+        return []
+    return [{
+        "name": family.name,
+        "histogram": {"aggregationTemporality": AGGREGATION_TEMPORALITY_CUMULATIVE, "dataPoints": points},
+    }]
 
 
 def registry_to_otlp_json(
@@ -75,8 +170,14 @@ def registry_to_otlp_json(
     try:
         metrics: List[Dict[str, Any]] = []
         for family in registry.collect():
+            if family.name.endswith("_created"):
+                continue
             if family.type == "counter":
                 metrics.extend(_counter_metrics(family, now_ns, fallback_start_ns))
+            elif family.type == "gauge":
+                metrics.extend(_gauge_metrics(family, now_ns))
+            elif family.type == "histogram":
+                metrics.extend(_histogram_metrics(family, now_ns, fallback_start_ns))
             else:
                 logger.debug("OTLP bridge: skipping unsupported family type %s (%s)", family.type, family.name)
         if not metrics:
