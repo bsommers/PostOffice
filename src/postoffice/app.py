@@ -316,6 +316,11 @@ class PostOffice:
 
     def _start_otel(self) -> None:
         """Starts the opt-in OTLP metrics exporter (OTEL_* env); never raises."""
+        if self.native_engine is not None:
+            logger.debug("OTLP export is owned by the native engine; Python exporter not started")
+            return
+        if self._otel_exporter is not None and self._otel_exporter.is_running:
+            return
         try:
             from postoffice.otel import MetricsExporter
 

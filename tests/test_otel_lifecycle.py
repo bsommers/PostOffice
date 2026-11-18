@@ -221,5 +221,143 @@ class TracerEndToEndTests(_FactoryMixin, unittest.TestCase):
         )
 
 
+class LifecycleTests(_FactoryMixin, unittest.TestCase):
+    def setUp(self):
+        self.patch_clients()
+        self.collector = FakeOtlpCollector().start()
+        self.addCleanup(self.collector.stop)
+
+    def _env(self, **extra):
+        env = dict(OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url, OTEL_METRIC_EXPORT_INTERVAL="50")
+        env.update(extra)
+        return env_with(**env)
+
+    def test_no_config_starts_nothing_and_metrics_unchanged(self):
+        with mock.patch.dict(os.environ, env_with(), clear=True), \
+                mock.patch("http.client.HTTPConnection") as hc, \
+                mock.patch("http.client.HTTPSConnection") as hsc:
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.metrics_manager.record_routed("a", "b")
+            before = po.metrics_manager.get_metrics_text()
+            po.add_broker("b1", "mqtt")
+            po.start()
+            self.assertEqual(otel_threads(), [])
+            po.stop()
+            after = po.metrics_manager.get_metrics_text()
+            hc.assert_not_called()
+            hsc.assert_not_called()
+        self.assertEqual(before, after)
+        self.assertNotIn("postoffice_otel_dropped", after if isinstance(after, str) else after.decode())
+
+    def test_sdk_disabled_starts_nothing(self):
+        with mock.patch.dict(os.environ, self._env(OTEL_SDK_DISABLED="true"), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.start()
+            self.assertEqual(otel_threads(), [])
+            self.assertIsNone(po._otel_exporter)
+        import time
+
+        time.sleep(0.2)
+        self.assertEqual(len(self.collector.requests), 0)
+
+    def test_constructor_is_side_effect_free(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            self.assertEqual(otel_threads(), [])
+            self.assertIsNone(po._otel_exporter)
+            import time
+
+            time.sleep(0.2)
+            self.assertEqual(len(self.collector.requests), 0)
+            po.metrics_manager.record_routed("a", "b")
+            po.start()
+            self.assertEqual(otel_threads(), ["postoffice-otel-metrics"])
+
+    def test_native_engine_skips_python_exporter(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.native_engine = MagicMock()
+            po.start()
+            self.assertIsNone(po._otel_exporter)
+            self.assertEqual(otel_threads(), [])
+
+    def test_start_twice_one_thread_stop_twice_clean(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.metrics_manager.record_routed("a", "b")
+            po.start()
+            first = po._otel_exporter
+            po.start()
+            self.assertIs(po._otel_exporter, first)
+            self.assertEqual(otel_threads(), ["postoffice-otel-metrics"])
+            po.stop()
+            po.stop()
+            self.assertEqual(otel_threads(), [])
+            self.assertIsNone(po._otel_exporter)
+
+    def test_restart_builds_fresh_exporter_and_exports_again(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.metrics_manager.record_routed("a", "b")
+            po.start()
+            first = po._otel_exporter
+            self.assertTrue(self.collector.wait_for_requests(1))
+            po.stop()
+            self.collector.clear()
+            po.start()
+            self.assertIsNotNone(po._otel_exporter)
+            self.assertIsNot(po._otel_exporter, first)
+            self.assertTrue(self.collector.wait_for_requests(1))
+
+    def test_reset_ends_exporter_thread(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.metrics_manager.record_routed("a", "b")
+            po.start()
+            self.assertEqual(otel_threads(), ["postoffice-otel-metrics"])
+            po.reset()
+            self.assertEqual(otel_threads(), [])
+
+    def test_exporter_start_failure_does_not_abort_start(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.add_broker("b1", "mqtt")
+            with mock.patch("postoffice.otel.MetricsExporter.start", side_effect=RuntimeError("boom")):
+                with self.assertLogs("postoffice.app", level=logging.WARNING) as logs:
+                    po.start()
+            self.assertIsNone(po._otel_exporter)
+            self.assertTrue(po.is_running)
+            self.clients[0].connect.assert_called_once()
+            self.assertTrue(any("RuntimeError" in m for m in logs.output))
+
+    def test_from_env_failure_does_not_abort_start(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.add_broker("b1", "mqtt")
+            with mock.patch("postoffice.otel.MetricsExporter.from_env", side_effect=RuntimeError("boom")):
+                with self.assertLogs("postoffice.app", level=logging.WARNING):
+                    po.start()
+            self.assertIsNone(po._otel_exporter)
+            self.clients[0].connect.assert_called_once()
+
+    def test_stop_leaves_no_live_thread_with_healthy_collector(self):
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            po = PostOffice()
+            po.metrics_manager.record_routed("a", "b")
+            po.start()
+            self.assertTrue(self.collector.wait_for_requests(1))
+            po.stop()
+        self.assertFalse(wait_until(lambda: bool(otel_threads()), timeout=0.2))
+
+
 if __name__ == "__main__":
     unittest.main()
