@@ -1,0 +1,224 @@
+"""Signal-agnostic OTLP export pipeline: bounded drop-oldest queue, stdlib HTTP sender, worker thread.
+
+Routing and ack paths never touch anything here; all I/O happens on the daemon worker thread.
+"""
+
+import collections
+import http.client
+import logging
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from typing import Callable, Mapping, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_QUEUE_MAXLEN = 2048
+DEFAULT_BACKOFF_INITIAL = 1.0
+DEFAULT_BACKOFF_MAX = 60.0
+IDLE_POLL_S = 0.25
+
+_MAX_RESPONSE_READ = 64 * 1024
+
+
+@dataclass(frozen=True)
+class SendResult:
+    outcome: str  # "ok" | "retry" | "drop"
+    retry_after: Optional[float] = None
+    detail: str = ""
+
+
+class BoundedExportQueue:
+    """Fixed-size FIFO of ``(seq, payload)``; ``offer`` is non-blocking and evicts the oldest entry when full."""
+
+    def __init__(
+        self,
+        signal: str,
+        maxlen: Optional[int] = None,
+        on_drop: Optional[Callable[[str, int], None]] = None,
+    ) -> None:
+        self.signal = signal
+        self.maxlen = DEFAULT_QUEUE_MAXLEN if maxlen is None else maxlen
+        self._on_drop = on_drop
+        self._dq: "collections.deque[Tuple[int, bytes]]" = collections.deque()
+        self._lock = threading.Lock()
+        self._next_seq = 0
+
+    def offer(self, payload: bytes) -> None:
+        evicted = 0
+        try:
+            with self._lock:
+                while self._dq and len(self._dq) >= self.maxlen:
+                    self._dq.popleft()
+                    evicted += 1
+                self._dq.append((self._next_seq, payload))
+                self._next_seq += 1
+        except Exception:
+            logger.debug("OTLP queue offer failed", exc_info=True)
+            return
+        if evicted:
+            self.note_dropped(evicted)
+
+    def peek(self) -> Optional[Tuple[int, bytes]]:
+        with self._lock:
+            return self._dq[0] if self._dq else None
+
+    def discard(self, seq: int) -> bool:
+        with self._lock:
+            if self._dq and self._dq[0][0] == seq:
+                self._dq.popleft()
+                return True
+            return False
+
+    def note_dropped(self, n: int = 1) -> None:
+        if self._on_drop is None:
+            return
+        try:
+            self._on_drop(self.signal, n)
+        except Exception:
+            logger.debug("OTLP on_drop callback failed", exc_info=True)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._dq)
+
+
+class OtlpHttpSender:
+    """POSTs one payload per connection using ``http.client`` (no proxies, no redirects)."""
+
+    def __init__(self, url: str, headers: Mapping[str, str], timeout_s: float) -> None:
+        self._parts = urllib.parse.urlsplit(url)
+        self._headers = dict(headers)
+        self._timeout_s = timeout_s
+        path = self._parts.path or "/"
+        self._target = path + ("?" + self._parts.query if self._parts.query else "")
+
+    def post(self, payload: bytes) -> SendResult:
+        conn = None
+        try:
+            parts = self._parts
+            cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+            conn = cls(parts.hostname, parts.port, timeout=self._timeout_s)
+            headers = {
+                "Content-Type": "application/json",
+                "Connection": "close",
+                "User-Agent": "postoffice-otel/1",
+            }
+            headers.update(self._headers)
+            conn.request("POST", self._target, body=payload, headers=headers)
+            resp = conn.getresponse()
+            resp.read(_MAX_RESPONSE_READ)
+            if resp.status == 200:
+                return SendResult("ok")
+            return SendResult("retry", detail=f"http {resp.status}")
+        except Exception as exc:
+            return SendResult("retry", detail=type(exc).__name__)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+class ExportWorker:
+    """Daemon thread that periodically produces payloads and drains the queue to the sender."""
+
+    def __init__(
+        self,
+        signal: str,
+        queue: BoundedExportQueue,
+        sender,
+        *,
+        produce: Optional[Callable[[], Optional[bytes]]] = None,
+        interval_s: Optional[float] = None,
+        backoff_initial: Optional[float] = None,
+        backoff_max: Optional[float] = None,
+        rng=None,
+    ) -> None:
+        self.signal = signal
+        self._queue = queue
+        self._sender = sender
+        self._produce = produce
+        self._interval_s = interval_s
+        self._backoff_initial = DEFAULT_BACKOFF_INITIAL if backoff_initial is None else backoff_initial
+        self._backoff_max = DEFAULT_BACKOFF_MAX if backoff_max is None else backoff_max
+        self._rng = rng
+        self._idle_poll = IDLE_POLL_S
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lifecycle_lock = threading.Lock()
+        self.consecutive_failures = 0
+
+    @property
+    def is_alive(self) -> bool:
+        t = self._thread
+        return t is not None and t.is_alive()
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self.is_alive:
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run, name=f"postoffice-otel-{self.signal}", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self, join_timeout: float = 2.0) -> None:
+        with self._lifecycle_lock:
+            thread = self._thread
+            self._stop_event.set()
+            if thread is None:
+                return
+            if thread is not threading.current_thread():
+                thread.join(timeout=join_timeout)
+                if thread.is_alive():
+                    logger.warning("OTLP %s export thread did not stop within %.1fs", self.signal, join_timeout)
+                    return
+            self._thread = None
+
+    def _run(self) -> None:
+        now = time.monotonic()
+        next_tick = now
+        next_send = now
+        while not self._stop_event.is_set():
+            try:
+                now = time.monotonic()
+                if self._produce is not None and self._interval_s is not None and now >= next_tick:
+                    try:
+                        payload = self._produce()
+                        if payload is not None:
+                            self._queue.offer(payload)
+                    except Exception as exc:
+                        logger.warning("OTLP %s snapshot failed (%s)", self.signal, type(exc).__name__)
+                    next_tick = time.monotonic() + self._interval_s
+                while not self._stop_event.is_set() and time.monotonic() >= next_send:
+                    head = self._queue.peek()
+                    if head is None:
+                        break
+                    seq, payload = head
+                    result = self._sender.post(payload)
+                    if result.outcome == "ok":
+                        self._queue.discard(seq)
+                        self.consecutive_failures = 0
+                    elif result.outcome == "drop":
+                        self._queue.discard(seq)
+                        self._queue.note_dropped()
+                        logger.warning("OTLP %s batch dropped (%s)", self.signal, result.detail)
+                    else:
+                        self.consecutive_failures += 1
+                        next_send = time.monotonic() + self._backoff_initial
+                        logger.debug("OTLP %s send failed (%s)", self.signal, result.detail)
+                        break
+                now = time.monotonic()
+                deadlines = [self._idle_poll]
+                if self._produce is not None and self._interval_s is not None:
+                    deadlines.append(next_tick - now)
+                if len(self._queue):
+                    deadlines.append(next_send - now)
+                self._stop_event.wait(max(0.0, min(deadlines)))
+            except Exception:
+                logger.exception("OTLP %s export loop error", self.signal)
+                self._stop_event.wait(self._idle_poll)

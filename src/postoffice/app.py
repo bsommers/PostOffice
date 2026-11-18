@@ -47,6 +47,7 @@ class PostOffice:
         self.native_engine: Optional[Any] = None
         self._native_metrics_port: Optional[int] = None
         self._started = False
+        self._otel_exporter: Optional[Any] = None
         if use_native_engine:
             from postoffice.native import NativeEngine
 
@@ -313,6 +314,29 @@ class PostOffice:
             self.native_engine.stop_metrics_server()
         self._native_metrics_port = None
 
+    def _start_otel(self) -> None:
+        """Starts the opt-in OTLP metrics exporter (OTEL_* env); never raises."""
+        try:
+            from postoffice.otel import MetricsExporter
+
+            exporter = MetricsExporter.from_env(self.metrics_manager)
+            if exporter is not None:
+                exporter.start()
+                self._otel_exporter = exporter
+        except Exception as exc:
+            self._otel_exporter = None
+            logger.warning("OTLP metrics export failed to start (%s)", type(exc).__name__)
+
+    def _stop_otel(self) -> None:
+        """Stops the OTLP metrics exporter if one is running (idempotent)."""
+        exporter, self._otel_exporter = self._otel_exporter, None
+        if exporter is None:
+            return
+        try:
+            exporter.stop()
+        except Exception as exc:
+            logger.warning("OTLP metrics export failed to stop cleanly (%s)", type(exc).__name__)
+
     def start(self) -> None:
         """
         Starts connections for all registered brokers and metrics HTTP server if configured.
@@ -327,6 +351,7 @@ class PostOffice:
             if self.metrics_port is not None:
                 self.router.metrics.start_server(self.metrics_port, addr=self.metrics_addr)
         self._started = True
+        self._start_otel()
 
         logger.info("Starting all PostOffice broker connections...")
         for name, broker in self.brokers.items():
@@ -342,6 +367,7 @@ class PostOffice:
         logger.info("Stopping all PostOffice broker connections...")
         self._started = False
         self._stop_native_metrics()
+        self._stop_otel()
         self.router.metrics.stop_server()
         for name, broker in self.brokers.items():
             try:
