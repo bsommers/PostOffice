@@ -14,12 +14,12 @@
 
 ### OpenTelemetry export
 
-- [ ] **OTEL-01**: Python engine exports metrics over OTLP/HTTP, bridged from existing metrics, configured via standard `OTEL_*` environment variables
+- [x] **OTEL-01**: Python engine exports metrics over OTLP/HTTP, bridged from existing metrics, configured via standard `OTEL_*` environment variables
 - [ ] **OTEL-02**: Native engine exports the same metrics over OTLP/HTTP with no new third-party Rust dependencies and the edge profile within its size budget
 - [ ] **OTEL-03**: Each routed message produces a trace span (ingress, route, egress) in both engines, with route and broker attributes and no payload content
 - [ ] **OTEL-04**: W3C `traceparent` context is propagated through MQTT 5 user properties, AMQP headers, Kafka headers, and HTTP/WebSocket headers
 - [ ] **OTEL-05**: Structured logs and DLQ events are exportable as OTLP logs correlated with trace IDs
-- [ ] **OTEL-06**: OTel export is opt-in and off by default; a collector outage never blocks or drops routing (bounded buffer, drop-oldest)
+- [x] **OTEL-06**: OTel export is opt-in and off by default; a collector outage never blocks or drops routing (bounded buffer, drop-oldest)
 - [ ] **OTEL-07**: ControlPlane can enable and configure OTel export at runtime (signed config event) for Python and native workers
 
 ### Control plane cleanup
@@ -51,8 +51,8 @@
 | NMET-02 | Phase 9 | Complete |
 | NMET-03 | Phase 9 | Complete |
 | NMET-04 | Phase 9 | Complete |
-| OTEL-01 | Phase 10 | Pending |
-| OTEL-06 | Phase 10 | Pending |
+| OTEL-01 | Phase 10 | Complete |
+| OTEL-06 | Phase 10 | Complete |
 | OTEL-02 | Phase 11 | Pending |
 | OTEL-03 | Phase 12 | Pending |
 | OTEL-04 | Phase 12 | Pending |

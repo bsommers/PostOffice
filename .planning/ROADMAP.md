@@ -70,7 +70,7 @@
 **Milestone Goal:** Make PostOffice observable through OpenTelemetry, with the Python and native engines exporting the same signals (metrics, traces, logs) over OTLP, off by default and never in the routing hot path.
 
 - [x] **Phase 9: Native Metrics Parity** - Native `/metrics` matches the Python metric set and `PostOffice` starts the native metrics server (completed 2026-11-17)
-- [ ] **Phase 10: Python OTLP Metrics Export & Safety Gates** - Opt-in OTLP/HTTP metrics from the Python engine with bounded, non-blocking export
+- [x] **Phase 10: Python OTLP Metrics Export & Safety Gates** - Opt-in OTLP/HTTP metrics from the Python engine with bounded, non-blocking export (completed 2026-11-18)
 - [ ] **Phase 11: Native OTLP Metrics Export** - Native engine exports the same metrics over OTLP/HTTP with no new Rust dependencies
 - [ ] **Phase 12: Distributed Tracing & Context Propagation** - Per-message spans in both engines with W3C `traceparent` carried across every protocol hop
 - [ ] **Phase 13: OTLP Logs & DLQ Event Export** - Structured logs and DLQ events exported as OTLP logs correlated with trace IDs
@@ -108,14 +108,14 @@ Plans:
   3. With the collector down, unreachable, or slow, routing throughput and upstream acknowledgements are unaffected, and the export buffer stays bounded, discarding the oldest data first.
   4. When the collector comes back, export resumes without restarting the worker.
 
-**Plans:** 5 plans
+**Plans:** 5/5 plans complete
 
 Plans:
-- [ ] 10-01-PLAN.md — Tracer: PostOffice.start() with OTEL env delivers a counter to a fake OTLP collector; off-by-default lifecycle guards (OTEL-01, OTEL-06)
-- [ ] 10-02-PLAN.md — Complete OTEL_* env parsing/validation/redaction and config-to-wire tests (OTEL-01)
-- [ ] 10-03-PLAN.md — Gauge and histogram OTLP conversion plus Prometheus-parity tests (OTEL-01)
-- [ ] 10-04-PLAN.md — Bounded drop-oldest queue (batches + bytes), send classification, backoff/recovery, lazy dropped counter (OTEL-06)
-- [ ] 10-05-PLAN.md — Facade-level outage safety tests, docs, CHANGELOG and phase gate (OTEL-01, OTEL-06)
+- [x] 10-01-PLAN.md — Tracer: PostOffice.start() with OTEL env delivers a counter to a fake OTLP collector; off-by-default lifecycle guards (OTEL-01, OTEL-06)
+- [x] 10-02-PLAN.md — Complete OTEL_* env parsing/validation/redaction and config-to-wire tests (OTEL-01)
+- [x] 10-03-PLAN.md — Gauge and histogram OTLP conversion plus Prometheus-parity tests (OTEL-01)
+- [x] 10-04-PLAN.md — Bounded drop-oldest queue (batches + bytes), send classification, backoff/recovery, lazy dropped counter (OTEL-06)
+- [x] 10-05-PLAN.md — Facade-level outage safety tests, docs, CHANGELOG and phase gate (OTEL-01, OTEL-06)
 
 #### Phase 11: Native OTLP Metrics Export
 
@@ -184,7 +184,7 @@ Plans:
 | Remediation D1-D11 + Native Phases 0-5 | v3.0 | 20/20 slices | Complete | 2026-11-05 |
 | Tracks 1-4 (SDK, Edge, Soak, FLT-01/ADPT-01) | v3.1 | 4/4 tracks | Complete | 2026-11-08 |
 | 9. Native Metrics Parity | v3.2 | 4/4 | Complete    | 2026-11-17 |
-| 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 0/5 | Planned | - |
+| 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 5/5 | Complete    | 2026-11-18 |
 | 11. Native OTLP Metrics Export | v3.2 | 0/TBD | Not started | - |
 | 12. Distributed Tracing & Context Propagation | v3.2 | 0/TBD | Not started | - |
 | 13. OTLP Logs & DLQ Event Export | v3.2 | 0/TBD | Not started | - |
