@@ -24,12 +24,14 @@ class MetricsExporter:
         backoff_initial: Optional[float] = None,
         backoff_max: Optional[float] = None,
         queue_maxlen: Optional[int] = None,
+        queue_max_bytes: Optional[int] = None,
     ) -> None:
         self.config = config
         self._metrics_manager = metrics_manager
         self._backoff_initial = pipeline.DEFAULT_BACKOFF_INITIAL if backoff_initial is None else backoff_initial
         self._backoff_max = pipeline.DEFAULT_BACKOFF_MAX if backoff_max is None else backoff_max
         self._queue_maxlen = pipeline.DEFAULT_QUEUE_MAXLEN if queue_maxlen is None else queue_maxlen
+        self._queue_max_bytes = pipeline.DEFAULT_QUEUE_MAX_BYTES if queue_max_bytes is None else queue_max_bytes
         self._worker: Optional[pipeline.ExportWorker] = None
         self._queue: Optional[pipeline.BoundedExportQueue] = None
 
@@ -48,6 +50,13 @@ class MetricsExporter:
     def consecutive_failures(self) -> int:
         return self._worker.consecutive_failures if self._worker is not None else 0
 
+    def _on_drop(self, signal: str, n: int) -> None:
+        logger.debug("OTLP %s batches dropped: %d", signal, n)
+        try:
+            self._metrics_manager.otel_dropped_counter().labels(signal=signal).inc(n)
+        except Exception:
+            logger.debug("OTLP dropped counter update failed", exc_info=True)
+
     def start(self) -> None:
         if self.is_running:
             return
@@ -63,8 +72,13 @@ class MetricsExporter:
         self._queue = pipeline.BoundedExportQueue(
             "metrics",
             maxlen=self._queue_maxlen,
-            on_drop=lambda signal, n: logger.debug("OTLP %s batches dropped: %d", signal, n),
+            max_bytes=self._queue_max_bytes,
+            on_drop=self._on_drop,
         )
+        try:
+            self._metrics_manager.otel_dropped_counter().labels(signal="metrics")
+        except Exception:
+            logger.debug("OTLP dropped counter unavailable", exc_info=True)
         sender = pipeline.OtlpHttpSender(cfg.endpoint, cfg.headers, cfg.timeout_s)
         self._worker = pipeline.ExportWorker(
             "metrics",
