@@ -15,6 +15,7 @@ from typing import Callable, Mapping, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 DEFAULT_QUEUE_MAXLEN = 2048
+DEFAULT_QUEUE_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_BACKOFF_INITIAL = 1.0
 DEFAULT_BACKOFF_MAX = 60.0
 IDLE_POLL_S = 0.25
@@ -30,44 +31,73 @@ class SendResult:
 
 
 class BoundedExportQueue:
-    """Fixed-size FIFO of ``(seq, payload)``; ``offer`` is non-blocking and evicts the oldest entry when full."""
+    """FIFO of ``(seq, payload)`` bounded by batch count and total payload bytes.
+
+    ``offer`` never blocks or raises and evicts the oldest entries first. The lock guards only O(1)
+    deque/counter operations and is released before any ``on_drop`` callback runs.
+    """
 
     def __init__(
         self,
         signal: str,
         maxlen: Optional[int] = None,
+        max_bytes: Optional[int] = None,
         on_drop: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         self.signal = signal
         self.maxlen = DEFAULT_QUEUE_MAXLEN if maxlen is None else maxlen
+        self.max_bytes = DEFAULT_QUEUE_MAX_BYTES if max_bytes is None else max_bytes
+        if self.maxlen <= 0:
+            raise ValueError("maxlen must be > 0")
+        if self.max_bytes <= 0:
+            raise ValueError("max_bytes must be > 0")
         self._on_drop = on_drop
         self._dq: "collections.deque[Tuple[int, bytes]]" = collections.deque()
         self._lock = threading.Lock()
         self._next_seq = 0
+        self._bytes = 0
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
 
     def offer(self, payload: bytes) -> None:
-        evicted = 0
+        dropped = 0
         try:
-            with self._lock:
-                while self._dq and len(self._dq) >= self.maxlen:
-                    self._dq.popleft()
-                    evicted += 1
-                self._dq.append((self._next_seq, payload))
-                self._next_seq += 1
+            if not isinstance(payload, (bytes, bytearray)):
+                dropped = 1
+            else:
+                size = len(payload)
+                with self._lock:
+                    if size > self.max_bytes:
+                        dropped = 1
+                    else:
+                        while self._dq and (
+                            len(self._dq) >= self.maxlen or self._bytes + size > self.max_bytes
+                        ):
+                            _, old = self._dq.popleft()
+                            self._bytes -= len(old)
+                            dropped += 1
+                        self._dq.append((self._next_seq, bytes(payload)))
+                        self._next_seq += 1
+                        self._bytes += size
         except Exception:
             logger.debug("OTLP queue offer failed", exc_info=True)
             return
-        if evicted:
-            self.note_dropped(evicted)
+        if dropped:
+            self.note_dropped(dropped)
 
     def peek(self) -> Optional[Tuple[int, bytes]]:
         with self._lock:
             return self._dq[0] if self._dq else None
 
     def discard(self, seq: int) -> bool:
+        """Removes the head only if it is still ``seq`` (it may have been evicted while in flight)."""
         with self._lock:
             if self._dq and self._dq[0][0] == seq:
-                self._dq.popleft()
+                _, old = self._dq.popleft()
+                self._bytes -= len(old)
                 return True
             return False
 

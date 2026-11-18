@@ -108,6 +108,8 @@ class MetricsManager:
         setattr(self.registry, "_postoffice_readiness_fn", lambda: self._readiness_fn())
         self._server_handle: Optional[Tuple[WSGIServer, threading.Thread]] = None
         self._server_lock = threading.Lock()
+        self._otel_dropped: Optional[Counter] = None
+        self._otel_dropped_lock = threading.Lock()
 
         # Metrics Definitions
         self.messages_routed = Counter(
@@ -172,6 +174,21 @@ class MetricsManager:
             ['source_broker', 'reason'],
             registry=self.registry
         )
+
+    def otel_dropped_counter(self) -> Counter:
+        """Lazily creates (once per manager) the OTLP export drop counter; absent unless export starts."""
+        counter = self._otel_dropped
+        if counter is not None:
+            return counter
+        with self._otel_dropped_lock:
+            if self._otel_dropped is None:
+                self._otel_dropped = Counter(
+                    'postoffice_otel_dropped_total',
+                    'Telemetry export batches dropped before delivery, by signal',
+                    ['signal'],
+                    registry=self.registry
+                )
+            return self._otel_dropped
 
     def _label(self, name: str, value: str) -> str:
         """Maps a label value through the per-label-name cardinality guard."""
