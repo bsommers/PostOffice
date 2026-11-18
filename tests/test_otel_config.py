@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 from unittest import mock
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 from fakes_otlp_collector import FakeOtlpCollector, wait_until  # noqa: E402
@@ -305,6 +305,140 @@ class ConfigParseTests(_LogMixin, unittest.TestCase):
             text = record.getMessage()
             self.assertNotIn("s3cret", text)
             self.assertNotIn("r3dact", text)
+
+
+def _attrs(kvs):
+    return {kv["key"]: kv["value"]["stringValue"] for kv in kvs}
+
+
+class ConfigWireTests(_LogMixin, unittest.TestCase):
+    def setUp(self):
+        self.collector = FakeOtlpCollector().start()
+        self.addCleanup(self.collector.stop)
+
+    def exporter(self, **extra):
+        env = env_with(**extra)
+        manager = MetricsManager()
+        manager.record_routed("src", "dst")
+        exporter = MetricsExporter.from_env(manager, environ=env)
+        self.assertIsNotNone(exporter)
+        self.addCleanup(exporter.stop)
+        return exporter
+
+    def test_env_headers_resource_service_name_path_reach_the_collector(self):
+        exporter = self.exporter(
+            OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url,
+            OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer s3cret,x-tenant=a%20b",
+            OTEL_EXPORTER_OTLP_METRICS_HEADERS="x-tenant=override",
+            OTEL_RESOURCE_ATTRIBUTES="deployment.environment=ci,team=a%20b",
+            OTEL_SERVICE_NAME="svc-env",
+            OTEL_METRIC_EXPORT_INTERVAL="40",
+        )
+        exporter.start()
+        self.assertTrue(self.collector.wait_for_requests(1))
+        req = self.collector.requests[0]
+        self.assertEqual(req.path, "/v1/metrics")
+        self.assertEqual(req.headers["authorization"], "Bearer s3cret")
+        self.assertEqual(req.headers["x-tenant"], "override")
+        attrs = _attrs(req.json["resourceMetrics"][0]["resource"]["attributes"])
+        self.assertEqual(attrs["service.name"], "svc-env")
+        self.assertEqual(attrs["deployment.environment"], "ci")
+        self.assertEqual(attrs["team"], "a b")
+        self.assertEqual(attrs["telemetry.sdk.language"], "python")
+
+    def test_metrics_endpoint_custom_path_is_used_exactly(self):
+        exporter = self.exporter(
+            OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=self.collector.url + "/custom/path",
+            OTEL_METRIC_EXPORT_INTERVAL="40",
+        )
+        exporter.start()
+        self.assertTrue(self.collector.wait_for_requests(1))
+        self.assertEqual({r.path for r in self.collector.requests}, {"/custom/path"})
+
+    def test_interval_cadence_is_honored(self):
+        # The pipeline exports once at start, then once per interval.
+        slow = self.exporter(OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url, OTEL_METRIC_EXPORT_INTERVAL="400")
+        slow.start()
+        self.assertTrue(self.collector.wait_for_requests(1, timeout=2.0))
+        t0 = time.monotonic()
+        self.assertFalse(wait_until(lambda: len(self.collector.requests) >= 2, timeout=0.15))
+        self.assertTrue(wait_until(lambda: len(self.collector.requests) >= 2, timeout=2.0))
+        self.assertGreaterEqual(time.monotonic() - t0, 0.15)
+        slow.stop()
+        self.collector.clear()
+        fast = self.exporter(OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url, OTEL_METRIC_EXPORT_INTERVAL="40")
+        fast.start()
+        self.assertTrue(wait_until(lambda: len(self.collector.requests) >= 3, timeout=2.0))
+
+    def test_timeout_is_honored_against_a_slow_collector(self):
+        exporter = self.exporter(
+            OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url,
+            OTEL_EXPORTER_OTLP_TIMEOUT="100",
+            OTEL_METRIC_EXPORT_INTERVAL="40",
+        )
+        self.assertEqual(exporter.config.timeout_s, 0.1)
+        self.collector.set_mode("slow")
+        self.collector.set_delay(0.6)
+        exporter.start()
+        self.assertTrue(wait_until(lambda: exporter.consecutive_failures >= 1, timeout=3.0))
+        t0 = time.monotonic()
+        exporter.stop()
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def start_post_office(self, **extra):
+        env = env_with(OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url, OTEL_METRIC_EXPORT_INTERVAL="40")
+        env.update(extra)
+        app_cap = self.capture("postoffice.app")
+        otel_cap = self.capture(OTEL_LOGGER)
+        with mock.patch.dict(os.environ, env, clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.metrics_manager.record_routed("a", "b")
+            po.start()
+        return po, app_cap, otel_cap
+
+    def assertInert(self, po):
+        self.assertEqual(otel_threads(), [])
+        self.assertIsNone(po._otel_exporter)
+        time.sleep(0.2)
+        self.assertEqual(len(self.collector.requests), 0)
+
+    def test_invalid_config_is_inert_and_logs_exactly_one_warning(self):
+        cases = {
+            "interval": {"OTEL_METRIC_EXPORT_INTERVAL": "abc"},
+            "endpoint": {"OTEL_EXPORTER_OTLP_ENDPOINT": "ftp://127.0.0.1:1"},
+            "grpc": {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"},
+        }
+        for name, extra in cases.items():
+            with self.subTest(case=name):
+                po, app_cap, otel_cap = self.start_post_office(**extra)
+                self.assertInert(po)
+                self.assertEqual(len(otel_cap.warnings()), 1, [r.getMessage() for r in otel_cap.records])
+                self.assertEqual(app_cap.warnings(), [])
+                self.assertTrue(po.is_running)
+                po.stop()
+
+    def test_sdk_disabled_is_inert_and_silent(self):
+        po, app_cap, otel_cap = self.start_post_office(OTEL_SDK_DISABLED="TRUE")
+        self.assertInert(po)
+        self.assertEqual(otel_cap.warnings(), [])
+        self.assertEqual(app_cap.warnings(), [])
+
+    def test_secret_header_never_reaches_a_log_on_the_wire_path(self):
+        self.collector.set_response(503)
+        cap = self.capture()
+        exporter = self.exporter(
+            OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url,
+            OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer s3cret",
+            OTEL_RESOURCE_ATTRIBUTES="token=r3dact",
+            OTEL_METRIC_EXPORT_INTERVAL="40",
+        )
+        exporter.start()
+        self.assertTrue(self.collector.wait_for_requests(2))
+        exporter.stop()
+        self.assertGreater(len(cap.records), 0)
+        self.assertNotIn("s3cret", cap.text())
+        self.assertNotIn("r3dact", cap.text())
 
 
 if __name__ == "__main__":
