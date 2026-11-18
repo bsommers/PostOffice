@@ -4,10 +4,16 @@ Bounded drop-oldest queue, lazy dropped counter, send classification, backoff an
 Network is loopback fake collector or mocks only.
 """
 
+import http.client
+import json
 import os
+import ssl
 import sys
 import threading
+import time
 import unittest
+from unittest import mock
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(__file__))
 from fakes_otlp_collector import FakeOtlpCollector, wait_until  # noqa: E402
@@ -227,6 +233,205 @@ class ExporterDropWiringTests(unittest.TestCase):
             return False
 
         self.assertTrue(wait_until(has_positive_dropped, timeout=5))
+
+
+class SenderClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = FakeOtlpCollector().start()
+        self.addCleanup(self.collector.stop)
+
+    def sender(self, timeout_s=2.0, headers=None, path="/v1/metrics"):
+        return pipeline.OtlpHttpSender(self.collector.url + path, headers or {}, timeout_s)
+
+    def test_200_empty_body_is_ok_single_request(self):
+        res = self.sender().post(b"{}")
+        self.assertEqual(res.outcome, "ok")
+        self.assertEqual(len(self.collector.requests), 1)
+
+    def test_200_partial_success_logged_not_retried(self):
+        evil = "bad\x1b[31mstuff\n" + ("x" * 500)
+        body = json.dumps(
+            {"partialSuccess": {"rejectedDataPoints": "2", "errorMessage": evil}}
+        ).encode()
+        self.collector.set_response(200, body=body)
+        with self.assertLogs("postoffice.otel", level="WARNING") as cm:
+            res = self.sender().post(b"{}")
+        self.assertEqual(res.outcome, "ok")
+        self.assertEqual(len(self.collector.requests), 1)
+        text = "\n".join(cm.output)
+        self.assertIn("2", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("x" * 201, text)
+        self.assertEqual(len(cm.records), 1)
+        self.assertNotIn("\n", cm.records[0].getMessage())
+
+    def test_other_2xx_ok(self):
+        for status in (202, 204):
+            self.collector.set_response(status, body=b"")
+            self.assertEqual(self.sender().post(b"{}").outcome, "ok", status)
+
+    def test_retryable_statuses(self):
+        for status in (429, 502, 503, 504):
+            self.collector.set_response(status)
+            res = self.sender().post(b"{}")
+            self.assertEqual(res.outcome, "retry", status)
+
+    def test_retry_after_parsing(self):
+        cases = {
+            "2": 2.0,
+            "Wed, 21 Oct 2026 07:28:00 GMT": None,
+            "-3": None,
+            "soon": None,
+            "1.5": None,
+        }
+        for value, expected in cases.items():
+            self.collector.set_response(503, headers={"Retry-After": value})
+            res = self.sender().post(b"{}")
+            self.assertEqual(res.outcome, "retry")
+            self.assertEqual(res.retry_after, expected, value)
+
+    def test_non_retryable_statuses_drop(self):
+        for status in (400, 401, 404, 500):
+            self.collector.set_response(status)
+            res = self.sender().post(b"{}")
+            self.assertEqual(res.outcome, "drop", status)
+            self.assertEqual(res.detail, f"HTTP {status}")
+
+    def test_redirect_not_followed(self):
+        other = FakeOtlpCollector().start()
+        self.addCleanup(other.stop)
+        self.collector.set_response(302, headers={"Location": other.url + "/x"})
+        res = self.sender().post(b"{}")
+        self.assertEqual(res.outcome, "drop")
+        self.assertEqual(len(self.collector.requests), 1)
+        self.assertEqual(len(other.requests), 0)
+
+    def test_connection_refused_retries(self):
+        self.collector.set_mode("down")
+        res = self.sender().post(b"{}")
+        self.assertEqual(res.outcome, "retry")
+        self.assertEqual(res.detail, "ConnectionRefusedError")
+
+    def test_read_timeout_retries(self):
+        self.collector.set_mode("slow")
+        self.collector.set_delay(0.6)
+        start = time.monotonic()
+        res = self.sender(timeout_s=0.1).post(b"{}")
+        self.assertEqual(res.outcome, "retry")
+        self.assertLess(time.monotonic() - start, 0.55)
+        self.assertEqual(res.detail, "TimeoutError")
+
+    def test_request_shape(self):
+        sender = self.sender(
+            headers={"X-Api-Key": "secret-k", "content-type": "text/evil", "Connection": "keep-alive"},
+            path="/v1/metrics?a=b",
+        )
+        self.assertEqual(sender.post(b'{"a":1}').outcome, "ok")
+        req = self.collector.requests[0]
+        self.assertEqual(req.method, "POST")
+        self.assertEqual(req.path, "/v1/metrics?a=b")
+        self.assertEqual(req.headers["content-type"], "application/json")
+        self.assertEqual(req.headers["connection"], "close")
+        self.assertTrue(req.headers["user-agent"].startswith("postoffice-otel"))
+        self.assertEqual(req.headers["x-api-key"], "secret-k")
+
+    def test_default_path_is_slash(self):
+        s = pipeline.OtlpHttpSender(self.collector.url, {}, 2.0)
+        self.assertEqual(s.post(b"{}").outcome, "ok")
+        self.assertEqual(self.collector.requests[0].path, "/")
+
+    def test_large_response_body_is_bounded(self):
+        self.collector.set_response(200, body=b"z" * (1024 * 1024))
+        start = time.monotonic()
+        res = self.sender().post(b"{}")
+        self.assertEqual(res.outcome, "ok")
+        self.assertLess(time.monotonic() - start, 2.0)
+
+
+class SenderMockTests(unittest.TestCase):
+    def _conn(self, status=200, body=b"{}", headers=None):
+        conn = MagicMock()
+        resp = MagicMock()
+        resp.status = status
+        resp.read.return_value = body
+        resp.getheader.side_effect = lambda name, default=None: (headers or {}).get(name, default)
+        conn.getresponse.return_value = resp
+        return conn, resp
+
+    def test_https_uses_verifying_context(self):
+        conn, _ = self._conn()
+        with mock.patch("http.client.HTTPSConnection", return_value=conn) as https, \
+                mock.patch("http.client.HTTPConnection") as http_cls:
+            res = pipeline.OtlpHttpSender("https://collector.example:4318/v1/metrics", {}, 1.0).post(b"{}")
+        self.assertEqual(res.outcome, "ok")
+        http_cls.assert_not_called()
+        ctx = https.call_args.kwargs["context"]
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        conn.close.assert_called()
+
+    def test_http_never_uses_https_connection(self):
+        conn, _ = self._conn()
+        with mock.patch("http.client.HTTPConnection", return_value=conn), \
+                mock.patch("http.client.HTTPSConnection") as https:
+            pipeline.OtlpHttpSender("http://collector.example:4318/v1/metrics", {}, 1.0).post(b"{}")
+        https.assert_not_called()
+
+    def test_response_read_is_capped(self):
+        conn, resp = self._conn()
+        with mock.patch("http.client.HTTPConnection", return_value=conn):
+            pipeline.OtlpHttpSender("http://h:1/", {}, 1.0).post(b"{}")
+        self.assertTrue(resp.read.called)
+        for call in resp.read.call_args_list:
+            self.assertTrue(call.args)
+            self.assertLessEqual(call.args[0], 65536)
+
+    def test_ssl_error_retries_with_class_name(self):
+        conn, _ = self._conn()
+        conn.request.side_effect = ssl.SSLError("secret-detail-should-not-leak")
+        with mock.patch("http.client.HTTPSConnection", return_value=conn):
+            res = pipeline.OtlpHttpSender("https://u:pw@h:4318/", {}, 1.0).post(b"{}")
+        self.assertEqual(res.outcome, "retry")
+        self.assertEqual(res.detail, "SSLError")
+        conn.close.assert_called()
+
+    def test_http_exception_retries(self):
+        conn, _ = self._conn()
+        conn.getresponse.side_effect = http.client.BadStatusLine("x")
+        with mock.patch("http.client.HTTPConnection", return_value=conn):
+            res = pipeline.OtlpHttpSender("http://h:1/", {}, 1.0).post(b"{}")
+        self.assertEqual(res.outcome, "retry")
+        self.assertEqual(res.detail, "BadStatusLine")
+
+    def test_invalid_header_value_drops_without_raising(self):
+        conn, _ = self._conn()
+        conn.request.side_effect = ValueError("Invalid header value")
+        with mock.patch("http.client.HTTPConnection", return_value=conn):
+            res = pipeline.OtlpHttpSender("http://h:1/", {"x": "a\nb"}, 1.0).post(b"{}")
+        self.assertEqual(res.outcome, "drop")
+        conn.close.assert_called()
+
+    def test_unexpected_exception_never_escapes(self):
+        conn, _ = self._conn()
+        conn.request.side_effect = RuntimeError("boom")
+        with mock.patch("http.client.HTTPConnection", return_value=conn):
+            res = pipeline.OtlpHttpSender("http://h:1/", {}, 1.0).post(b"{}")
+        self.assertEqual(res.outcome, "retry")
+
+    def test_logs_never_contain_headers_or_userinfo(self):
+        conn, _ = self._conn(status=400)
+        with mock.patch("http.client.HTTPSConnection", return_value=conn), \
+                self.assertLogs("postoffice.otel", level="DEBUG") as cm:
+            sender = pipeline.OtlpHttpSender(
+                "https://user:pw@h:4318/v1/metrics", {"Authorization": "Bearer tok"}, 1.0
+            )
+            res = sender.post(b"{}")
+            pipeline.logger.debug("sentinel")
+        self.assertEqual(res.outcome, "drop")
+        joined = "\n".join(cm.output) + res.detail
+        for leak in ("user", "pw", "Bearer", "tok"):
+            self.assertNotIn(leak, joined.replace("sentinel", ""))
 
 
 if __name__ == "__main__":
