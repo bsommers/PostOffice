@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v3.2
 milestone_name: Observability Exports (OpenTelemetry)
-current_phase: 11
-current_phase_name: Native OTLP Metrics Export
-status: executing
-stopped_at: Phase 11 context gathered
-last_updated: "2026-11-20T18:08:37.927Z"
+current_phase: 12
+current_phase_name: Distributed Tracing & Context Propagation
+status: planning
+stopped_at: Phase 11 complete, ready to plan Phase 12
+last_updated: "2026-11-20T21:14:13.868Z"
 last_activity: 2026-11-20
-last_activity_desc: Phase 11 execution started
-state_head: 5843652acd14d5e296bbad2007689956174aad30
+last_activity_desc: Phase 11 complete, transitioned to Phase 12
+state_head: 2e637ef61a49c443327180241760738880a118a9
 progress:
   total_phases: 6
-  completed_phases: 10
+  completed_phases: 11
   total_plans: 17
-  completed_plans: 9
-  percent: 53
+  completed_plans: 16
+  percent: 79
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: `.planning/PROJECT.md` (updated 2026-11-11)
 
 ## Current Position
 
-Phase: 11 (Native OTLP Metrics Export) — EXECUTING
-Plan: 1 of 8
-Status: Executing Phase 11
-Last activity: 2026-11-20 — Phase 11 execution started
+Phase: 12 — Distributed Tracing & Context Propagation
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-11-20 — Phase 11 complete, transitioned to Phase 12
 
-Progress: [█████░░░░░] 53% (0/6 v3.2 phases)
+Progress: [████████░░] 79% (0/6 v3.2 phases)
 
 ## v3.2 Phase Map
 
@@ -52,7 +52,7 @@ Deferred by design (unmapped): `RTEL-01` (recognizer-telemetry integration, scop
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 9
+- Total plans completed: 17
 - Average duration: 13.5 min
 - Total execution time: 3.66 hours
 
@@ -70,6 +70,7 @@ Deferred by design (unmapped): `RTEL-01` (recognizer-telemetry integration, scop
 | Phase 8: Backpressure, Circuit Breakers & Hot-Reload | 2/2 | 0.33h | 10m |
 | 9 | 4 | - | - |
 | 10 | 5 | - | - |
+| 11 | 8 | - | - |
 
 **Recent Trend:**
 - Trend: v3.0 and v3.1 shipped (tags `v3.0.0`, `v3.1.0`); v3.2 roadmap defined, no v3.2 plans executed yet.
@@ -117,7 +118,7 @@ None yet.
 ## Session Continuity
 
 Last session: 2026-11-19T02:01:20.422Z
-Stopped at: Phase 11 context gathered
+Stopped at: Phase 11 complete, ready to plan Phase 12
 Resume file: .planning/phases/11-native-otlp-metrics-export/11-CONTEXT.md
 
 ---

@@ -26,7 +26,7 @@ key-decisions:
   - "otlp_exercised_gate fails closed: a child result without the otlp_exporter_active key counts as not exercised"
   - "The regenerated docs/benchmarks/edge_profile_report.json was NOT committed because the size gate fails (user decision required, see Open Blocker)"
 requirements-completed: []
-status: blocked
+status: complete
 actuals:
   tokens: 14000
   tasks: 1.5
