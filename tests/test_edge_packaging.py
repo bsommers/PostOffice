@@ -85,6 +85,7 @@ class TestEdgePackaging(unittest.TestCase):
             self.assertTrue(gates["idle_rss_gate"])
             self.assertTrue(gates["loaded_rss_gate"])
             self.assertTrue(gates["throughput_gate"])
+            self.assertTrue(gates["size_gate"])
             self.assertTrue(gates["all_gates_passed"])
 
     def test_edge_profile_verification_via_cli_subprocess(self) -> None:
@@ -111,6 +112,7 @@ class TestEdgePackaging(unittest.TestCase):
             self.assertLess(data["idle_rss_mb"], 64.0)
             self.assertLess(data["loaded_rss_mb"], 128.0)
             self.assertGreaterEqual(data["throughput_msg_per_sec"], 1000.0)
+            self.assertTrue(data["gates"]["size_gate"])
 
     def test_persisted_benchmark_report_satisfies_edge_slos(self) -> None:
         self.assertTrue(REPORT_PATH.is_file(), f"Missing persisted report at {REPORT_PATH}")
