@@ -1,23 +1,34 @@
 {
   "profile": "edge",
-  "created_at": "2026-11-06T18:44:52Z",
+  "created_at": "2026-11-20T20:47:43Z",
   "all_gates_passed": true,
-  "idle_rss_mb": 14.0,
-  "loaded_rss_mb": 34.34,
-  "throughput_msg_per_sec": 15522.9,
+  "idle_rss_mb": 14.04,
+  "loaded_rss_mb": 34.54,
+  "throughput_msg_per_sec": 11733.4,
   "binary_sizes": {
-    "worker_binary_bytes": 700472,
-    "worker_binary_kb": 684.1,
-    "worker_binary_stripped_bytes": 602776,
-    "worker_binary_stripped_kb": 588.6,
-    "libpostoffice_so_bytes": 1052744,
-    "libpostoffice_so_kb": 1028.1,
-    "libpostoffice_so_stripped_bytes": 897560,
-    "libpostoffice_so_stripped_kb": 876.5
+    "worker_binary_bytes": 719784,
+    "worker_binary_kb": 702.9,
+    "worker_binary_stripped_bytes": 619160,
+    "worker_binary_stripped_kb": 604.6,
+    "libpostoffice_so_bytes": 1209008,
+    "libpostoffice_so_kb": 1180.7,
+    "libpostoffice_so_stripped_bytes": 1036824,
+    "libpostoffice_so_stripped_kb": 1012.5
+  },
+  "size_budget": {
+    "passed": true,
+    "worker_stripped_bytes": 619160,
+    "lib_stripped_bytes": 1036824,
+    "worker_limit_bytes": 1048576,
+    "delta_limit_bytes": 131072,
+    "baseline_present": true,
+    "worker_delta_bytes": 4096,
+    "lib_delta_bytes": 98304,
+    "reasons": []
   },
   "idle_sync": {
-    "idle_rss_bytes": 14680064,
-    "idle_rss_mb": 14.0,
+    "idle_rss_bytes": 14725120,
+    "idle_rss_mb": 14.04,
     "idle_rss_limit_mb": 64.0,
     "passed": true,
     "applied_version": 1,
@@ -31,12 +42,13 @@
   "loaded_workload": {
     "messages_processed": 2500,
     "payload_bytes": 1024,
-    "duration_sec": 0.1611,
-    "throughput_msg_per_sec": 15522.9,
-    "loaded_rss_bytes": 36012032,
-    "loaded_rss_mb": 34.34,
-    "vm_rss_kb": 35168,
-    "vm_hwm_kb": 35168,
+    "duration_sec": 0.2131,
+    "throughput_msg_per_sec": 11733.4,
+    "loaded_rss_bytes": 36212736,
+    "loaded_rss_mb": 34.54,
+    "vm_rss_kb": 35364,
+    "vm_hwm_kb": 35364,
+    "otlp_exporter_active": true,
     "loaded_rss_limit_mb": 128.0,
     "throughput_target_msg_per_sec": 1000.0,
     "passed": true
@@ -45,6 +57,8 @@
     "idle_rss_gate": true,
     "loaded_rss_gate": true,
     "throughput_gate": true,
+    "size_gate": true,
+    "otlp_exercised_gate": true,
     "all_gates_passed": true
   }
 }
