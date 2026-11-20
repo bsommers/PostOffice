@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Native OTLP Metrics Export (Phase 11):**
+  - `OTEL-02`: opt-in OTLP/HTTP JSON export from `native/libpostoffice` ([`src/otlp/`](native/libpostoffice/src/otlp/)) with the same metric names, kinds and label sets as the Python exporter and the same `OTEL_*` variables; std-only with no new Rust dependency. `https://` endpoints are refused with a warning that recommends a local collector or sidecar. See [Observability & DLQ](docs/user-guide/observability-and-dlq.md#native-engine-export).
+  - Safety gate: bounded drop-oldest queue (2048 batches, 16 MiB) counted in `postoffice_otel_dropped_total`, capped jittered backoff; a collector outage never affects routing or acks (`tests/test_native_otlp_outage.py`).
+  - Two additive C ABI functions, `po_engine_start_otlp_export` and `po_engine_stop_otlp_export`; `PO_ABI_VERSION` is unchanged.
+  - Edge size gate in `scripts/verify_edge_profile.py` against `docs/benchmarks/edge_size_baseline.json`, and the edge RSS and throughput budgets are now measured with the exporter running (`otlp_exercised_gate`).
 - **Python OTLP Metrics Export & Safety Gates (Phase 10):**
   - `OTEL-01`: opt-in OTLP/HTTP JSON export of the Prometheus registry (counters, gauges, histograms with identical names and labels), configured by the standard `OTEL_*` environment variables and started by `PostOffice.start()`; stdlib only, in [`src/postoffice/otel/`](src/postoffice/otel/). See [Observability & DLQ](docs/user-guide/observability-and-dlq.md#opentelemetry-otlp-metrics-export).
   - `OTEL-06`: off by default; bounded drop-oldest export queue (batches and bytes), capped jittered backoff, automatic recovery without restart, lazily created `postoffice_otel_dropped_total`; a down, erroring or slow collector never blocks or loses routing and acks (`tests/test_otel_lifecycle.py`).
@@ -19,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - With `use_native_engine=True`, the native metrics server replaces the Python metrics server.
+- With `use_native_engine=True`, the native engine exports OTLP metrics itself, whether or not a native metrics server is configured; the Python exporter stays off.
 
 ## [3.1.0] - 2026-11-08
 

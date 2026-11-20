@@ -46,7 +46,7 @@ PostOffice embeds Prometheus instrumentation via `MetricsManager`, providing rea
 | `postoffice_sender_events_total` | Counter | `source_broker`, `category` | Problem events attributed to senders. |
 | `postoffice_inflight_messages` | Gauge | `source_broker` | Accepted messages not yet acknowledged. The engines differ: the Python engine reports leases for sources with `set_inflight_limit` until ack/nack. The native engine is route-scoped: it counts a message from entry to exit of `route()` and emits a `0.0` series for every accepted source. Because scrapes serialise with routing, the native value reads as an idle/presence indicator rather than a queue depth. |
 | `postoffice_circuit_breaker_state` | Gauge | `target_broker` | Current state of per-broker egress circuit breaker (`0` = `CLOSED`, `1` = `OPEN`, `2` = `HALF_OPEN`). |
-| `postoffice_otel_dropped_total` | Counter | `signal` | Telemetry batches dropped before delivery to the OTLP collector (export queue overflow or a non-retryable collector response). Created lazily: it exists only once OTLP export has started on the Python engine. Without OTEL configuration the family is absent and `/metrics` is unchanged. See [OpenTelemetry (OTLP) Metrics Export](#opentelemetry-otlp-metrics-export). |
+| `postoffice_otel_dropped_total` | Counter | `signal` | Telemetry batches dropped before delivery to the OTLP collector (export queue overflow or a non-retryable collector response). Created lazily: it exists only once OTLP export has started, on either the Python or the native engine. Without OTEL configuration the family is absent and `/metrics` is unchanged. See [OpenTelemetry (OTLP) Metrics Export](#opentelemetry-otlp-metrics-export). |
 
 ### Enabling the HTTP Scraping Endpoint
 
@@ -133,7 +133,7 @@ postoffice_routing_duration_seconds_count{source_broker="mqtt_local"} 14205.0
 
 ## OpenTelemetry (OTLP) Metrics Export
 
-The Python engine can push the same metrics that `/metrics` serves to any OTLP/HTTP collector. Export is opt-in, off by default and configured only through the standard `OTEL_*` environment variables (there is no Python API or Control Plane setting for it). It uses OTLP/HTTP with JSON encoding and the standard library only, so it adds no pip dependency and imports no OpenTelemetry SDK. The code lives in `src/postoffice/otel/`.
+Both engines can push the same metrics that `/metrics` serves to any OTLP/HTTP collector: the Python exporter in `src/postoffice/otel/` and the native exporter inside `libpostoffice` (`native/libpostoffice/src/otlp/`). Export is opt-in, off by default and configured only through the standard `OTEL_*` environment variables, which are the same for both exporters (there is no Python API or Control Plane setting for it). Both use OTLP/HTTP with JSON encoding and the standard library only, so neither adds a dependency (no pip package, no OpenTelemetry SDK, no new Rust crate). The sections below describe the Python exporter; [Native Engine Export](#native-engine-export) lists what differs.
 
 ### Enabling Export
 
@@ -194,12 +194,36 @@ A slow, failing or absent collector cannot slow, block or lose routing or upstre
 
 These guarantees are enforced by the facade-level `OutageSafetyTests` in `tests/test_otel_lifecycle.py` (stuck sender, throughput of at least half the no-exporter baseline with the collector down, returning 500 or 503, or slow, bounded queue, recovery without restart, prompt stop).
 
+### Native Engine Export
+
+With `use_native_engine=True` the native engine exports OTLP metrics itself and the Python exporter does not start, so nothing is exported twice.
+
+**Enabling.** Set `OTEL_EXPORTER_OTLP_ENDPOINT` (and any other `OTEL_*` variable from the table above) before `po.start()`, or before `NativeEngine.start_metrics_server` when you drive the engine directly. Nothing is started or connected without an endpoint.
+
+**When it runs.** The exporter starts together with the native metrics server. When no `metrics_port` is configured, `PostOffice.start()` starts it through the argument-less C functions `po_engine_start_otlp_export` and `po_engine_stop_otlp_export` (additive; `PO_ABI_VERSION` is unchanged). It stops with the metrics server, `stop()` or `reset()`. `set_metrics_port` restarts it and discards any buffered batches.
+
+**Differences from the Python exporter.** Everything else (variable names, defaults, caps, redaction rules, metric names, kinds and label sets) is the same.
+
+| Aspect | Python exporter | Native exporter |
+|---|---|---|
+| Transport | `http://` and `https://` | Plain HTTP/1.1 only. An `https://` endpoint logs a warning and disables native export; use a local collector or sidecar to terminate TLS. |
+| `telemetry.sdk.language` | `python` | `rust` |
+| Collector `partialSuccess` body | Parsed; a rejection is logged | Not parsed or logged |
+| Worker thread | `postoffice-otel-metrics` | `po-otlp-metrics` |
+| Diagnostics | `logging` | stderr, lines prefixed `postoffice:` |
+
+**Safety guarantees.** The native exporter keeps at most 2048 batches and about 16 MiB, dropping the oldest first and counting every drop in `postoffice_otel_dropped_total{signal="metrics"}`. Requests time out after 5 seconds by default, failures back off from 1 s to 60 s with jitter and honor `Retry-After`, only 429, 502, 503, 504 and I/O errors are retried, and stopping is prompt and bounded. Routing never touches the buffer or the network, so a down, slow or erroring collector cannot slow or lose routing and acks (`tests/test_native_otlp_outage.py`).
+
+**Edge budget.** The exporter is compiled into both the `edge` and the default profile with no cargo feature and no new dependency. `scripts/verify_edge_profile.py` gates the stripped `postoffice-worker` under 1 MiB and at most 128 KiB growth per stripped artifact over the recorded `docs/benchmarks/edge_size_baseline.json`, and measures RSS and throughput with the exporter running.
+
+**Rebuild reminder.** Python loads the prebuilt `libpostoffice.so`, so run `cargo build --release --manifest-path native/libpostoffice/Cargo.toml` after editing Rust.
+
 ### Operational Notes
 
 - Export starts in `PostOffice.start()` and stops in `stop()` and `reset()`. Starting twice does not create a second exporter.
 - The worker exports immediately when it starts and then once per interval.
 - There is no final flush at shutdown: up to one interval of data may not be exported.
-- With `use_native_engine=True` the Python exporter does not start.
+- With `use_native_engine=True` the Python exporter does not start; the native exporter takes over (see [Native Engine Export](#native-engine-export)).
 - JSON is the only encoding; a collector that accepts only protobuf is not supported.
 - Only metrics are exported. Runtime configuration through the Control Plane is not part of this feature.
 
@@ -207,8 +231,9 @@ These guarantees are enforced by the facade-level `OutageSafetyTests` in `tests/
 
 - To confirm export, check that the collector receives `POST /v1/metrics` and that `postoffice_otel_dropped_total` stays flat. A rising value means the collector is unreachable, too slow, or rejecting batches.
 - Warnings you may see: `OTLP export disabled: ...` (configuration rejected, see the table above), `OTLP metrics send failed (...)` (collector unreachable or returning a retryable status), `OTLP metrics batch dropped (HTTP <status>)` (non-retryable response), and `OTLP collector ... partially rejected data` (the collector accepted the request but rejected some data points).
-- Prefer `https://` for any non-loopback collector.
-- Pass credentials only through `OTEL_EXPORTER_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`. Credentials embedded in the URL are rejected, and header values are never logged.
+- Native engine warnings go to stderr with the prefix `postoffice:`: `native metrics export disabled: ...` (an `https://` endpoint, credentials in the URL, an invalid interval or `grpc`), `OTLP metrics export to <endpoint> failed (...); retrying with backoff`, and `OTLP metrics batch dropped by <endpoint> (HTTP <status>)`.
+- Prefer `https://` for any non-loopback collector on the Python engine. The native exporter refuses `https://`; send to a local collector or sidecar over plain HTTP and let it forward over TLS.
+- Pass credentials only through `OTEL_EXPORTER_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_METRICS_HEADERS`. Credentials embedded in the URL are rejected, and header values are never logged. The native exporter follows the same rule: credentials only through the headers variables.
 - Label values such as broker and topic names are exported, so the collector must be a trusted destination.
 
 ---
