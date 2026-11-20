@@ -343,6 +343,210 @@ pub(crate) mod test_support {
         }
     }
 
+    /// One scripted collector behavior; the step for connection N is `steps[min(N, last)]`.
+    #[derive(Clone, Debug)]
+    pub enum Step {
+        /// Read the request, then answer with `status`, extra headers and a body.
+        Respond {
+            status: u16,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+        },
+        /// Read the request, write raw bytes, close.
+        Raw(Vec<u8>),
+        /// Read the request, never answer (held until the collector stops).
+        Hang,
+        /// Close immediately without reading the request (kernel resets the peer).
+        Reset,
+        /// Read the request, then write one byte every 20 ms forever.
+        Trickle(Vec<u8>),
+    }
+
+    /// One request seen by a [`ScriptedCollector`].
+    #[derive(Clone, Debug)]
+    pub struct SeenRequest {
+        pub head: Vec<u8>,
+        pub body: Vec<u8>,
+        pub at: std::time::Instant,
+    }
+
+    impl SeenRequest {
+        pub fn head_text(&self) -> String {
+            String::from_utf8_lossy(&self.head).into_owned()
+        }
+    }
+
+    pub fn respond(status: u16) -> Step {
+        Step::Respond {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn respond_with(status: u16, headers: &[(&str, &str)]) -> Step {
+        Step::Respond {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Scripted std collector on `127.0.0.1:0`: records every request (head, body, arrival
+    /// time) and plays back an ordered list of [`Step`]s; the last step repeats.
+    pub struct ScriptedCollector {
+        pub addr: SocketAddr,
+        seen: Arc<Mutex<Vec<SeenRequest>>>,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    fn read_request(
+        stream: &mut std::net::TcpStream,
+        stop: &AtomicBool,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = buf[..pos].to_vec();
+                let lower = String::from_utf8_lossy(&head).to_lowercase();
+                let len = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return Some((head, buf[pos + 4..pos + 4 + len].to_vec()));
+                }
+            }
+            if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(5) {
+                return None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    impl ScriptedCollector {
+        pub fn start(steps: Vec<Step>) -> ScriptedCollector {
+            assert!(!steps.is_empty());
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted collector");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let seen: Arc<Mutex<Vec<SeenRequest>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sn, st) = (Arc::clone(&seen), Arc::clone(&stop));
+            let join = thread::spawn(move || {
+                let mut n = 0usize;
+                while !st.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let step = steps[n.min(steps.len() - 1)].clone();
+                            n += 1;
+                            let (sn, st) = (Arc::clone(&sn), Arc::clone(&st));
+                            thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                if let Step::Reset = step {
+                                    thread::sleep(Duration::from_millis(30));
+                                    return; // unread request data makes the kernel send RST
+                                }
+                                let Some((head, body)) = read_request(&mut stream, &st) else {
+                                    return;
+                                };
+                                sn.lock().unwrap_or_else(|e| e.into_inner()).push(SeenRequest {
+                                    head,
+                                    body,
+                                    at: std::time::Instant::now(),
+                                });
+                                match step {
+                                    Step::Respond { status, headers, body } => {
+                                        let mut out = format!("HTTP/1.1 {status} X\r\n");
+                                        for (k, v) in &headers {
+                                            out.push_str(&format!("{k}: {v}\r\n"));
+                                        }
+                                        out.push_str(&format!(
+                                            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                            body.len()
+                                        ));
+                                        let mut bytes = out.into_bytes();
+                                        bytes.extend_from_slice(&body);
+                                        let _ = stream.write_all(&bytes);
+                                    }
+                                    Step::Raw(bytes) => {
+                                        let _ = stream.write_all(&bytes);
+                                    }
+                                    Step::Hang => {
+                                        while !st.load(Ordering::Relaxed) {
+                                            thread::sleep(Duration::from_millis(10));
+                                        }
+                                    }
+                                    Step::Trickle(bytes) => {
+                                        let mut i = 0usize;
+                                        while !st.load(Ordering::Relaxed) {
+                                            let b = bytes[i % bytes.len().max(1)];
+                                            if stream.write_all(&[b]).is_err() {
+                                                break;
+                                            }
+                                            i += 1;
+                                            thread::sleep(Duration::from_millis(20));
+                                        }
+                                    }
+                                    Step::Reset => {}
+                                }
+                            });
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            });
+            ScriptedCollector {
+                addr,
+                seen,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        pub fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        pub fn port(&self) -> u16 {
+            self.addr.port()
+        }
+
+        pub fn requests(&self) -> Vec<SeenRequest> {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        pub fn count(&self) -> usize {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    impl Drop for ScriptedCollector {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
     /// Polls `pred` every 5 ms for up to `timeout`.
     pub fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + timeout;

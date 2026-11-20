@@ -200,14 +200,19 @@ fn retry(detail: &str) -> SendOutcome {
     }
 }
 
-fn io_detail(kind: std::io::ErrorKind) -> &'static str {
+/// Fixed-vocabulary description of an I/O failure (never carries OS error text).
+fn io_detail(kind: std::io::ErrorKind) -> String {
     use std::io::ErrorKind::*;
     match kind {
-        TimedOut | WouldBlock => "timeout",
-        ConnectionRefused => "connection refused",
-        ConnectionReset | ConnectionAborted | BrokenPipe => "connection reset",
-        _ => "io error",
+        TimedOut | WouldBlock => "timeout".to_string(),
+        ConnectionRefused => "connection refused".to_string(),
+        ConnectionReset | ConnectionAborted | BrokenPipe => "connection reset".to_string(),
+        other => format!("io error: {other:?}"),
     }
+}
+
+fn retry_io(kind: std::io::ErrorKind) -> SendOutcome {
+    retry(&io_detail(kind))
 }
 
 fn remaining(deadline: Instant) -> Option<Duration> {
@@ -219,8 +224,90 @@ fn remaining(deadline: Instant) -> Option<Duration> {
     }
 }
 
+/// Header names the client always sets itself; user headers with these names are dropped.
+const RESERVED_HEADERS: [&str; 6] = [
+    "content-type",
+    "content-length",
+    "host",
+    "connection",
+    "transfer-encoding",
+    "user-agent",
+];
+
+fn is_token_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+        })
+}
+
+/// Latin-1 bytes of a header value, or `None` when it holds CR, LF, NUL or a character above
+/// U+00FF (such headers are skipped rather than sent).
+fn latin1_value(value: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len());
+    for c in value.chars() {
+        let n = c as u32;
+        if n == 0 || n == 0x0a || n == 0x0d || n > 0xff {
+            return None;
+        }
+        out.push(n as u8);
+    }
+    Some(out)
+}
+
+/// Builds the request head: fixed headers first, then the filtered user headers.
+fn build_head(endpoint: &Endpoint, headers: &[(String, String)], body_len: usize) -> Vec<u8> {
+    let mut head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: postoffice-otel/1\r\n",
+        endpoint.target, endpoint.host_header, body_len
+    )
+    .into_bytes();
+    for (name, value) in headers {
+        if !is_token_name(name) || RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let Some(v) = latin1_value(value) else {
+            continue;
+        };
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(&v);
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// Parses `HTTP/1.<d> <ddd>[ reason]` strictly; the code must lie in 100..=599.
+fn parse_status_line(line: &[u8]) -> Option<u16> {
+    let rest = line.strip_prefix(b"HTTP/1.")?;
+    let (&minor, rest) = rest.split_first()?;
+    if !minor.is_ascii_digit() {
+        return None;
+    }
+    let rest = rest.strip_prefix(b" ")?;
+    if rest.len() < 3 || !rest[..3].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rest.len() > 3 && rest[3] != b' ' {
+        return None;
+    }
+    let code = (rest[0] - b'0') as u16 * 100 + (rest[1] - b'0') as u16 * 10 + (rest[2] - b'0') as u16;
+    (100..=599).contains(&code).then_some(code)
+}
+
+/// Value of the first header named `name` (case-insensitive) in the head lines after the
+/// status line.
+fn find_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n").skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then_some(v)
+    })
+}
+
 /// POSTs `body` to `endpoint`. Never blocks past `timeout` in connect, write or read (name
-/// resolution aside, which the caller bounds by detaching the worker on stop).
+/// resolution aside, which the caller bounds by detaching the worker on stop). Total: no
+/// panics on hostile input, response head capped at 64 KiB and the body is never read.
 pub fn http_post(
     endpoint: &Endpoint,
     headers: &[(String, String)],
@@ -233,12 +320,12 @@ pub fn http_post(
         Err(_) => return retry("resolve failed"),
     };
     let mut stream: Option<TcpStream> = None;
-    let mut last = "connect failed";
+    let mut last = "connect failed".to_string();
     for addr in addrs {
         let left = match remaining(deadline) {
             Some(l) => l,
             None => {
-                last = "timeout";
+                last = "timeout".to_string();
                 break;
             }
         };
@@ -252,68 +339,80 @@ pub fn http_post(
     }
     let mut stream = match stream {
         Some(s) => s,
-        None => return retry(last),
+        None => return retry(&last),
     };
+    let _ = stream.set_nodelay(true);
 
-    let mut head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: postoffice-otel/1\r\n",
-        endpoint.target,
-        endpoint.host_header,
-        body.len()
-    );
-    for (name, value) in headers {
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push_str("\r\n");
-    }
-    head.push_str("\r\n");
-
+    let head = build_head(endpoint, headers, body.len());
     let left = match remaining(deadline) {
         Some(l) => l,
         None => return retry("timeout"),
     };
     let _ = stream.set_write_timeout(Some(left));
     if let Err(e) = stream
-        .write_all(head.as_bytes())
+        .write_all(&head)
         .and_then(|_| stream.write_all(body))
         .and_then(|_| stream.flush())
     {
-        return retry(io_detail(e.kind()));
+        return retry_io(e.kind());
     }
 
-    // Read the response head only (never to EOF), bounded in size and time.
+    // Read the response head only (never to EOF), bounded in size and, via one overall
+    // deadline, in time: the read timeout is reset to the remaining time before every read.
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
-    loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= RESPONSE_READ_CAP {
-            break;
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= RESPONSE_READ_CAP {
+            return retry("response head too large");
         }
         let left = match remaining(deadline) {
             Some(l) => l,
             None => return retry("timeout"),
         };
         let _ = stream.set_read_timeout(Some(left));
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
+        let want = chunk.len().min(RESPONSE_READ_CAP - buf.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return retry("connection closed"),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) => return retry(io_detail(e.kind())),
+            Err(e) => return retry_io(e.kind()),
+        }
+    };
+
+    let head_bytes = &buf[..head_end];
+    let first_line = head_bytes
+        .split(|&b| b == b'\n')
+        .next()
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .unwrap_or(&[]);
+    let code = match parse_status_line(first_line) {
+        Some(c) => c,
+        None => return retry("bad response"),
+    };
+    let head_text = String::from_utf8_lossy(head_bytes);
+
+    // A declared body larger than we are willing to read marks a hostile or broken server.
+    if let Some(len) = find_header(&head_text, "content-length") {
+        let len = len.trim();
+        let well_formed = !len.is_empty() && len.bytes().all(|b| b.is_ascii_digit());
+        let too_big = well_formed
+            && (len.len() > 12 || len.parse::<u64>().map_or(true, |n| n > RESPONSE_READ_CAP as u64));
+        if too_big {
+            return retry("response too large");
         }
     }
 
-    let status = std::str::from_utf8(&buf[..buf.len().min(64)])
-        .ok()
-        .and_then(|s| s.lines().next())
-        .and_then(|l| l.strip_prefix("HTTP/1."))
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok());
-    match status {
-        Some(code) if (200..300).contains(&code) => SendOutcome::Ok,
-        Some(code) => SendOutcome::Retry {
-            retry_after: None,
+    match code {
+        200..=299 => SendOutcome::Ok,
+        429 | 502 | 503 | 504 => SendOutcome::Retry {
+            retry_after: find_header(&head_text, "retry-after").and_then(parse_retry_after),
             detail: format!("HTTP {code}"),
         },
-        None => retry("bad response"),
+        _ => SendOutcome::Drop {
+            detail: format!("HTTP {code}"),
+        },
     }
 }
 
@@ -516,5 +615,286 @@ mod tests {
         assert_eq!(q.offer(vec![0; 11]), 1);
         assert!(q.is_empty());
         assert_eq!(q.bytes(), 0);
+    }
+
+    // ---- http_post against a scripted collector ----
+    use crate::otlp::test_support::{respond, respond_with, ScriptedCollector, Step};
+
+    fn ep(port: u16) -> Endpoint {
+        Endpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            target: "/v1/metrics".to_string(),
+            host_header: format!("127.0.0.1:{port}"),
+            display: format!("http://127.0.0.1:{port}"),
+        }
+    }
+
+    fn post(c: &ScriptedCollector, headers: &[(&str, &str)], body: &[u8]) -> SendOutcome {
+        let hs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        http_post(&ep(c.port()), &hs, body, Duration::from_secs(2))
+    }
+
+    fn post_step(step: Step) -> (SendOutcome, usize) {
+        let c = ScriptedCollector::start(vec![step]);
+        let out = post(&c, &[], b"{}");
+        (out, c.count())
+    }
+
+    fn is_retry(o: &SendOutcome) -> bool {
+        matches!(o, SendOutcome::Retry { .. })
+    }
+
+    #[test]
+    fn wire_format_has_fixed_headers_and_exact_body() {
+        let c = ScriptedCollector::start(vec![respond(200)]);
+        let body = br#"{"a":1}"#;
+        assert_eq!(post(&c, &[("x-token", "abc")], body), SendOutcome::Ok);
+        let reqs = c.requests();
+        assert_eq!(reqs.len(), 1);
+        let head = reqs[0].head_text();
+        let lines: Vec<&str> = head.split("\r\n").collect();
+        assert_eq!(lines[0], "POST /v1/metrics HTTP/1.1");
+        assert_eq!(lines[1], format!("Host: 127.0.0.1:{}", c.port()));
+        assert_eq!(lines[2], "Content-Type: application/json");
+        assert_eq!(lines[3], format!("Content-Length: {}", body.len()));
+        assert_eq!(lines[4], "Connection: close");
+        assert_eq!(lines[5], "User-Agent: postoffice-otel/1");
+        assert_eq!(lines[6], "x-token: abc");
+        assert_eq!(lines.len(), 7);
+        assert_eq!(reqs[0].body, body.to_vec());
+    }
+
+    #[test]
+    fn reserved_user_headers_cannot_override_fixed_ones() {
+        let c = ScriptedCollector::start(vec![respond(200)]);
+        let out = post(
+            &c,
+            &[
+                ("Content-Type", "text/evil"),
+                ("CONTENT-LENGTH", "1"),
+                ("host", "evil.example"),
+                ("Connection", "keep-alive"),
+                ("Transfer-Encoding", "chunked"),
+                ("user-agent", "evil"),
+                ("x-keep", "yes"),
+            ],
+            b"{}",
+        );
+        assert_eq!(out, SendOutcome::Ok);
+        let head = c.requests()[0].head_text().to_lowercase();
+        assert_eq!(head.matches("content-type:").count(), 1);
+        assert_eq!(head.matches("content-length:").count(), 1);
+        assert_eq!(head.matches("host:").count(), 1);
+        assert_eq!(head.matches("connection:").count(), 1);
+        assert_eq!(head.matches("user-agent:").count(), 1);
+        assert!(!head.contains("transfer-encoding"));
+        assert!(!head.contains("evil"));
+        assert!(head.contains("x-keep: yes"));
+    }
+
+    #[test]
+    fn unsafe_header_values_are_skipped_and_latin1_is_one_byte() {
+        let c = ScriptedCollector::start(vec![respond(200)]);
+        let out = post(
+            &c,
+            &[
+                ("x-crlf", "a\r\nInjected: 1"),
+                ("x-nul", "a\0b"),
+                ("x-wide", "\u{20ac}"),
+                ("x-latin", "caf\u{e9}"),
+                ("bad name", "v"),
+                ("x-ok", "fine"),
+            ],
+            b"{}",
+        );
+        assert_eq!(out, SendOutcome::Ok);
+        let raw = &c.requests()[0].head;
+        let text = String::from_utf8_lossy(raw).to_lowercase();
+        assert!(!text.contains("injected"));
+        assert!(!text.contains("x-crlf"));
+        assert!(!text.contains("x-nul"));
+        assert!(!text.contains("x-wide"));
+        assert!(!text.contains("bad name"));
+        assert!(text.contains("x-ok: fine"));
+        assert!(raw.windows(8).any(|w| w == b"caf\xe9\r\nx-"));
+    }
+
+    #[test]
+    fn any_2xx_is_ok() {
+        for code in [200u16, 202, 204, 299] {
+            let (o, n) = post_step(respond(code));
+            assert_eq!(o, SendOutcome::Ok, "{code}");
+            assert_eq!(n, 1);
+        }
+    }
+
+    #[test]
+    fn retryable_statuses_retry_and_carry_retry_after() {
+        for code in [429u16, 502, 503, 504] {
+            let (o, _) = post_step(respond(code));
+            assert_eq!(
+                o,
+                SendOutcome::Retry {
+                    retry_after: None,
+                    detail: format!("HTTP {code}")
+                }
+            );
+            let (o, _) = post_step(respond_with(code, &[("retry-after", "7")]));
+            match o {
+                SendOutcome::Retry { retry_after, .. } => {
+                    assert_eq!(retry_after, Some(Duration::from_secs(7)), "{code}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Header name is matched case-insensitively; dates and junk are ignored.
+        let (o, _) = post_step(respond_with(503, &[("Retry-After", "3")]));
+        assert!(
+            matches!(o, SendOutcome::Retry { retry_after: Some(d), .. } if d == Duration::from_secs(3))
+        );
+        let (o, _) = post_step(respond_with(
+            503,
+            &[("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")],
+        ));
+        assert!(matches!(o, SendOutcome::Retry { retry_after: None, .. }));
+    }
+
+    #[test]
+    fn non_retryable_statuses_drop_and_redirects_are_not_followed() {
+        for code in [301u16, 307, 400, 401, 404, 413, 500, 501] {
+            let c = ScriptedCollector::start(vec![respond_with(
+                code,
+                &[("Location", "http://127.0.0.1:1/elsewhere")],
+            )]);
+            let o = post(&c, &[], b"{}");
+            assert_eq!(
+                o,
+                SendOutcome::Drop {
+                    detail: format!("HTTP {code}")
+                },
+                "{code}"
+            );
+            assert_eq!(c.count(), 1, "{code} must not be followed or repeated");
+        }
+    }
+
+    #[test]
+    fn connection_refused_retries() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let o = http_post(&ep(port), &[], b"{}", Duration::from_secs(2));
+        assert!(is_retry(&o), "{o:?}");
+    }
+
+    #[test]
+    fn reset_before_response_retries() {
+        let (o, _) = post_step(Step::Reset);
+        assert!(is_retry(&o), "{o:?}");
+    }
+
+    #[test]
+    fn eof_before_status_line_retries() {
+        let (o, n) = post_step(Step::Raw(Vec::new()));
+        assert!(is_retry(&o), "{o:?}");
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn garbage_status_lines_retry() {
+        for raw in [
+            &b"garbage\r\n\r\n"[..],
+            b"HTTP/2 200 OK\r\n\r\n",
+            b"HTTP/1.1 OK\r\n\r\n",
+            b"HTTP/1.1 20 X\r\n\r\n",
+            b"HTTP/1.1 2000 X\r\n\r\n",
+            b"\xff\xfe\x00\x01\r\n\r\n",
+            b"HTTP/1.1 200\r\n", // no head terminator, then EOF
+        ] {
+            let (o, _) = post_step(Step::Raw(raw.to_vec()));
+            assert!(is_retry(&o), "{raw:?} -> {o:?}");
+        }
+    }
+
+    #[test]
+    fn status_codes_outside_100_599_retry() {
+        for raw in [
+            &b"HTTP/1.1 099 X\r\n\r\n"[..],
+            b"HTTP/1.1 600 X\r\n\r\n",
+            b"HTTP/1.1 999 X\r\n\r\n",
+            b"HTTP/1.1 000 X\r\n\r\n",
+        ] {
+            let (o, _) = post_step(Step::Raw(raw.to_vec()));
+            assert!(is_retry(&o), "{raw:?} -> {o:?}");
+        }
+    }
+
+    #[test]
+    fn oversize_response_head_retries_without_buffering_it_all() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        raw.extend(std::iter::repeat(b'a').take(300 * 1024));
+        let (o, _) = post_step(Step::Raw(raw));
+        assert!(is_retry(&o), "{o:?}");
+    }
+
+    #[test]
+    fn huge_content_length_with_no_body_does_not_hang_or_allocate() {
+        let started = Instant::now();
+        let (o, _) = post_step(Step::Raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n".to_vec(),
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(is_retry(&o), "{o:?}");
+    }
+
+    #[test]
+    fn response_body_is_never_needed_for_the_decision() {
+        let (o, _) = post_step(Step::Respond {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![b'x'; 1024],
+        });
+        assert_eq!(o, SendOutcome::Ok);
+    }
+
+    #[test]
+    fn hung_collector_ends_near_the_timeout() {
+        let c = ScriptedCollector::start(vec![Step::Hang]);
+        let started = Instant::now();
+        let o = http_post(&ep(c.port()), &[], b"{}", Duration::from_millis(250));
+        let took = started.elapsed();
+        assert!(is_retry(&o), "{o:?}");
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_millis(900), "{took:?}");
+    }
+
+    #[test]
+    fn trickling_collector_hits_the_overall_deadline_not_per_read() {
+        let c = ScriptedCollector::start(vec![Step::Trickle(b"HTTP/1.1 200 OK\r\nX: ".to_vec())]);
+        let started = Instant::now();
+        let o = http_post(&ep(c.port()), &[], b"{}", Duration::from_millis(300));
+        let took = started.elapsed();
+        assert!(is_retry(&o), "{o:?}");
+        assert!(took < Duration::from_millis(1000), "{took:?}");
+    }
+
+    #[test]
+    fn detail_never_carries_response_text() {
+        let c = ScriptedCollector::start(vec![Step::Raw(
+            b"HTTP/1.1 503 TOP-SECRET-REASON\r\nX-Secret: hunter2\r\n\r\nbody-secret".to_vec(),
+        )]);
+        let o = post(&c, &[], b"{}");
+        match o {
+            SendOutcome::Retry { detail, .. } => {
+                assert_eq!(detail, "HTTP 503");
+                assert!(!detail.contains("SECRET") && !detail.contains("hunter2"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
