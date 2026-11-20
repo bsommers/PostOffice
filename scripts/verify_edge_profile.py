@@ -593,7 +593,20 @@ def run_verification(
     idle_rss_gate = bool(idle_sync["passed"])
     loaded_rss_gate = bool(loaded["loaded_rss_bytes"] < LOADED_RSS_LIMIT_BYTES)
     throughput_gate = bool(loaded["throughput_msg_per_sec"] >= THROUGHPUT_MIN_MSG_PER_SEC)
-    all_gates_passed = idle_rss_gate and loaded_rss_gate and throughput_gate
+
+    # Fail closed: a missing or malformed baseline is treated as no baseline.
+    try:
+        size_baseline = load_size_baseline(DEFAULT_SIZE_BASELINE_PATH)
+    except ValueError:
+        size_baseline = None
+    size_budget = evaluate_size_gate(
+        int(worker_sizes["stripped_bytes"]),
+        int(lib_sizes["stripped_bytes"]),
+        size_baseline,
+    )
+    size_gate = bool(size_budget["passed"])
+
+    all_gates_passed = idle_rss_gate and loaded_rss_gate and throughput_gate and size_gate
 
     report: Dict[str, Any] = {
         "profile": "edge",
@@ -612,12 +625,14 @@ def run_verification(
             "libpostoffice_so_stripped_bytes": lib_sizes["stripped_bytes"],
             "libpostoffice_so_stripped_kb": lib_sizes["stripped_kb"],
         },
+        "size_budget": size_budget,
         "idle_sync": idle_sync,
         "loaded_workload": loaded,
         "gates": {
             "idle_rss_gate": idle_rss_gate,
             "loaded_rss_gate": loaded_rss_gate,
             "throughput_gate": throughput_gate,
+            "size_gate": size_gate,
             "all_gates_passed": all_gates_passed,
         },
     }
@@ -684,6 +699,18 @@ def main() -> int:
     print(f"Idle / Sync RSS:             {report['idle_rss_mb']} MB (limit: {report['idle_sync']['idle_rss_limit_mb']} MB) -> {'PASS' if report['gates']['idle_rss_gate'] else 'FAIL'}")
     print(f"Loaded Workload RSS:         {report['loaded_rss_mb']} MB (limit: {report['loaded_workload']['loaded_rss_limit_mb']} MB) -> {'PASS' if report['gates']['loaded_rss_gate'] else 'FAIL'}")
     print(f"Loaded Throughput:           {report['throughput_msg_per_sec']} msg/s (target >= {report['loaded_workload']['throughput_target_msg_per_sec']} msg/s) -> {'PASS' if report['gates']['throughput_gate'] else 'FAIL'}")
+    size_budget = report["size_budget"]
+    if size_budget["baseline_present"]:
+        size_detail = (
+            f"{size_budget['worker_stripped_bytes']} B worker "
+            f"(limit: {size_budget['worker_limit_bytes']} B), "
+            f"worker delta {size_budget['worker_delta_bytes']:+d} B, "
+            f"lib delta {size_budget['lib_delta_bytes']:+d} B "
+            f"(delta limit: {size_budget['delta_limit_bytes']} B)"
+        )
+    else:
+        size_detail = f"{size_budget['worker_stripped_bytes']} B worker; " + "; ".join(size_budget["reasons"])
+    print(f"Size Budget:                 {size_detail} -> {'PASS' if report['gates']['size_gate'] else 'FAIL'}")
     print(f"All Gates Passed:            {report['all_gates_passed']}")
     print(f"Report written to:           {args.output}")
     print("================================================================================")

@@ -204,6 +204,134 @@ class RecordSizeBaselineTests(unittest.TestCase):
         self.assertEqual(result["rustc"], "unknown")
 
 
+class RunVerificationSizeGateTests(unittest.TestCase):
+    """run_verification wiring with build, RSS and throughput measurement mocked."""
+
+    EXISTING_REPORT_KEYS = {
+        "profile",
+        "created_at",
+        "all_gates_passed",
+        "idle_rss_mb",
+        "loaded_rss_mb",
+        "throughput_msg_per_sec",
+        "binary_sizes",
+        "idle_sync",
+        "loaded_workload",
+        "gates",
+    }
+    EXISTING_GATE_KEYS = {"idle_rss_gate", "loaded_rss_gate", "throughput_gate", "all_gates_passed"}
+
+    def _run(self, worker: int, lib: int, baseline_text):
+        """Runs run_verification with mocks; returns (report, written_report_path_contents)."""
+
+        def sizes(stripped: int) -> dict:
+            return {
+                "unstripped_bytes": stripped + 1000,
+                "unstripped_kb": 1.0,
+                "stripped_bytes": stripped,
+                "stripped_kb": 1.0,
+            }
+
+        idle = {
+            "idle_rss_bytes": 1,
+            "idle_rss_mb": 1.0,
+            "idle_rss_limit_mb": 64.0,
+            "passed": True,
+            "applied_version": 1,
+            "cli_output": {},
+        }
+        loaded = {
+            "loaded_rss_bytes": 1024,
+            "loaded_rss_mb": 1.0,
+            "throughput_msg_per_sec": 5000.0,
+            "loaded_rss_limit_mb": 128.0,
+            "throughput_target_msg_per_sec": 1000.0,
+            "passed": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            baseline_path = tmp_p / "baseline.json"
+            if baseline_text is not None:
+                baseline_path.write_text(baseline_text, encoding="utf-8")
+            out = tmp_p / "report.json"
+            with mock.patch.object(
+                vep, "build_edge_profile", return_value=(tmp_p / "w", tmp_p / "l")
+            ), mock.patch.object(
+                vep, "measure_file_sizes", side_effect=[sizes(worker), sizes(lib)]
+            ), mock.patch.object(
+                vep, "measure_idle_sync_rss", return_value=idle
+            ), mock.patch.object(
+                vep, "measure_loaded_workload", return_value=loaded
+            ), mock.patch.object(
+                vep, "DEFAULT_SIZE_BASELINE_PATH", baseline_path
+            ):
+                report = vep.run_verification(output_path=out, skip_build=False, count=10)
+            written = json.loads(out.read_text(encoding="utf-8"))
+        return report, written
+
+    def test_size_gate_passes_and_report_is_additive(self) -> None:
+        report, written = self._run(500_000, 900_000, json.dumps(_baseline()))
+        self.assertTrue(report["gates"]["size_gate"])
+        self.assertTrue(report["all_gates_passed"])
+        self.assertTrue(report["gates"]["all_gates_passed"])
+        self.assertEqual(
+            report["size_budget"],
+            vep.evaluate_size_gate(500_000, 900_000, _baseline()),
+        )
+        self.assertTrue(self.EXISTING_REPORT_KEYS <= set(report))
+        self.assertTrue(self.EXISTING_GATE_KEYS <= set(report["gates"]))
+        self.assertEqual(written["size_budget"], report["size_budget"])
+
+    def test_size_regression_fails_all_gates(self) -> None:
+        report, _ = self._run(500_000 + DELTA_LIMIT + 1, 900_000, json.dumps(_baseline()))
+        self.assertFalse(report["gates"]["size_gate"])
+        self.assertFalse(report["all_gates_passed"])
+        self.assertFalse(report["gates"]["all_gates_passed"])
+        # existing gates are untouched
+        self.assertTrue(report["gates"]["idle_rss_gate"])
+        self.assertTrue(report["gates"]["loaded_rss_gate"])
+        self.assertTrue(report["gates"]["throughput_gate"])
+        self.assertTrue(report["size_budget"]["reasons"])
+
+    def test_missing_baseline_fails_closed(self) -> None:
+        report, _ = self._run(500_000, 900_000, None)
+        self.assertFalse(report["gates"]["size_gate"])
+        self.assertFalse(report["all_gates_passed"])
+        self.assertFalse(report["size_budget"]["baseline_present"])
+        self.assertTrue(report["size_budget"]["reasons"])
+
+    def test_malformed_baseline_fails_closed_without_raising(self) -> None:
+        report, _ = self._run(500_000, 900_000, "{not json")
+        self.assertFalse(report["gates"]["size_gate"])
+        self.assertFalse(report["all_gates_passed"])
+        self.assertFalse(report["size_budget"]["baseline_present"])
+
+    def test_cli_summary_prints_size_line(self) -> None:
+        report, _ = self._run(500_000, 900_000, json.dumps(_baseline()))
+        with mock.patch.object(vep, "run_verification", return_value=report), mock.patch.object(
+            sys, "argv", ["verify_edge_profile.py", "--skip-build"]
+        ), mock.patch("builtins.print") as printed:
+            rc = vep.main()
+        self.assertEqual(rc, 0)
+        lines = [str(c.args[0]) for c in printed.call_args_list if c.args]
+        size_lines = [ln for ln in lines if ln.startswith("Size Budget")]
+        self.assertEqual(len(size_lines), 1)
+        self.assertIn("PASS", size_lines[0])
+        self.assertIn(str(vep.EDGE_WORKER_STRIPPED_LIMIT_BYTES), size_lines[0])
+
+    def test_cli_summary_reports_missing_baseline(self) -> None:
+        report, _ = self._run(500_000, 900_000, None)
+        with mock.patch.object(vep, "run_verification", return_value=report), mock.patch.object(
+            sys, "argv", ["verify_edge_profile.py", "--skip-build"]
+        ), mock.patch("builtins.print") as printed:
+            rc = vep.main()
+        self.assertEqual(rc, 1)
+        lines = [str(c.args[0]) for c in printed.call_args_list if c.args]
+        size_lines = [ln for ln in lines if ln.startswith("Size Budget")]
+        self.assertEqual(len(size_lines), 1)
+        self.assertIn("FAIL", size_lines[0])
+
+
 class TrackedBaselineFileTests(unittest.TestCase):
     def test_tracked_baseline_file(self) -> None:
         self.assertTrue(BASELINE_PATH.is_file(), f"Missing {BASELINE_PATH}")
