@@ -130,13 +130,103 @@ pub fn encode_otlp_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json::parse_json;
+    use crate::json::{parse_json, JsonValue};
 
     fn res() -> Vec<(String, String)> {
         vec![
             ("service.name".to_string(), "postoffice".to_string()),
             ("telemetry.sdk.language".to_string(), "rust".to_string()),
         ]
+    }
+
+    fn registry() -> MetricsRegistry {
+        MetricsRegistry::new(100_000)
+    }
+
+    /// Registry with every counter/gauge family populated (no histogram).
+    fn populated() -> MetricsRegistry {
+        let mut r = registry();
+        r.record_routed("src", "dst", "success");
+        r.record_routed("src", "dst", "success");
+        r.record_error("src", "timeout");
+        r.record_dlq("src", "kafka", "dead");
+        r.record_dlq_refused("src", "budget");
+        r.record_ingress("src", "rule1", "drop");
+        r.record_sender_event("src", "malformed");
+        r.inflight_begin("src");
+        r.inflight_begin("src");
+        r.inflight_end("src");
+        r.record_control_event("applied");
+        r
+    }
+
+    fn encode(r: &MetricsRegistry, now: u64, dropped: Option<u64>) -> Option<String> {
+        let snap = MetricsSnapshot::capture(r);
+        encode_otlp_json(&snap, &res(), now, dropped).map(|b| String::from_utf8(b).unwrap())
+    }
+
+    fn parse(text: &str) -> JsonValue {
+        parse_json(text).unwrap_or_else(|e| panic!("invalid json ({e}): {text}"))
+    }
+
+    fn metric_list(root: &JsonValue) -> &[JsonValue] {
+        root.get("resourceMetrics")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|rm| rm.get("scopeMetrics"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|sm| sm.get("metrics"))
+            .and_then(|v| v.as_array())
+            .expect("metrics array")
+    }
+
+    fn name_of(m: &JsonValue) -> &str {
+        m.get("name").and_then(|v| v.as_str()).expect("name")
+    }
+
+    fn kind_of(m: &JsonValue) -> &'static str {
+        for k in ["sum", "gauge", "histogram"] {
+            if m.get(k).is_some() {
+                return k;
+            }
+        }
+        panic!("no kind in {m:?}");
+    }
+
+    fn points_of(m: &JsonValue) -> &[JsonValue] {
+        m.get(kind_of(m))
+            .and_then(|d| d.get("dataPoints"))
+            .and_then(|v| v.as_array())
+            .expect("dataPoints")
+    }
+
+    fn attr_keys(p: &JsonValue) -> Vec<String> {
+        p.get("attributes")
+            .and_then(|v| v.as_array())
+            .expect("attributes")
+            .iter()
+            .map(|a| a.get("key").and_then(|k| k.as_str()).unwrap().to_string())
+            .collect()
+    }
+
+    fn attr_value(p: &JsonValue, key: &str) -> Option<String> {
+        p.get("attributes")
+            .and_then(|v| v.as_array())?
+            .iter()
+            .find(|a| a.get("key").and_then(|k| k.as_str()) == Some(key))
+            .and_then(|a| a.get("value"))
+            .and_then(|v| v.get("stringValue"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    fn find<'a>(root: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
+        metric_list(root).iter().find(|m| name_of(m) == name)
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
     }
 
     #[test]
@@ -164,5 +254,200 @@ mod tests {
         let tgt = text.find("target_broker").unwrap();
         assert!(src < status && status < tgt);
         assert!(text.contains("a\\\"b"));
+    }
+
+    #[test]
+    fn counter_gauge_families_have_parity_names_kinds_and_keys() {
+        let r = populated();
+        let text = encode(&r, u64::MAX / 2, Some(7)).unwrap();
+        let root = parse(&text);
+        let got: Vec<(String, &str, Vec<String>)> = metric_list(&root)
+            .iter()
+            .map(|m| {
+                let mut keys = attr_keys(&points_of(m)[0]);
+                keys.sort();
+                (name_of(m).to_string(), kind_of(m), keys)
+            })
+            .collect();
+        let want: Vec<(String, &str, Vec<String>)> = vec![
+            ("postoffice_messages_routed_total", "sum", s(&["source_broker", "status", "target_broker"])),
+            ("postoffice_routing_errors_total", "sum", s(&["error_type", "source_broker"])),
+            ("postoffice_dlq_messages_total", "sum", s(&["dlq_broker", "dlq_topic", "source_broker"])),
+            ("postoffice_dlq_refused_total", "sum", s(&["reason", "source_broker"])),
+            ("postoffice_ingress_total", "sum", s(&["action", "rule", "source_broker"])),
+            ("postoffice_sender_events_total", "sum", s(&["category", "source_broker"])),
+            ("postoffice_inflight_messages", "gauge", s(&["source_broker"])),
+            ("postoffice_control_events_total", "sum", s(&["result"])),
+            ("postoffice_otel_dropped_total", "sum", s(&["signal"])),
+        ]
+        .into_iter()
+        .map(|(n, k, a)| (n.to_string(), k, a))
+        .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn attributes_are_emitted_sorted_by_key() {
+        let r = populated();
+        let root = parse(&encode(&r, 1_000, None).unwrap());
+        for m in metric_list(&root) {
+            for p in points_of(m) {
+                let keys = attr_keys(p);
+                let mut sorted = keys.clone();
+                sorted.sort();
+                assert_eq!(keys, sorted, "unsorted attrs in {}", name_of(m));
+            }
+        }
+    }
+
+    #[test]
+    fn counters_are_floats_and_int64_fields_are_strings() {
+        let mut r = populated();
+        r.created_unix_ns = 5;
+        let text = encode(&r, 900, None).unwrap();
+        let root = parse(&text);
+        let routed = find(&root, "postoffice_messages_routed_total").unwrap();
+        let p = &points_of(routed)[0];
+        assert_eq!(p.get("asDouble").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(p.get("startTimeUnixNano").and_then(|v| v.as_str()), Some("5"));
+        assert_eq!(p.get("timeUnixNano").and_then(|v| v.as_str()), Some("900"));
+        assert!(text.contains("\"asDouble\":2.0"), "counter must be a float token");
+        for m in metric_list(&root) {
+            let temporality = m
+                .get("sum")
+                .and_then(|d| d.get("aggregationTemporality"))
+                .and_then(|v| v.as_f64());
+            if kind_of(m) == "sum" {
+                assert_eq!(temporality, Some(2.0), "{}", name_of(m));
+                assert_eq!(m.get("sum").and_then(|d| d.get("isMonotonic")).and_then(|v| v.as_bool()), Some(true));
+            } else {
+                assert!(temporality.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn gauge_has_no_start_time_and_negative_is_zero() {
+        let mut r = registry();
+        r.inflight.insert("neg".to_string(), -3);
+        r.inflight.insert("pos".to_string(), 4);
+        let root = parse(&encode(&r, 77, None).unwrap());
+        let g = find(&root, "postoffice_inflight_messages").unwrap();
+        assert_eq!(kind_of(g), "gauge");
+        let pts = points_of(g);
+        assert_eq!(pts.len(), 2);
+        for p in pts {
+            assert!(p.get("startTimeUnixNano").is_none());
+            assert_eq!(p.get("timeUnixNano").and_then(|v| v.as_str()), Some("77"));
+        }
+        let by = |name: &str| {
+            pts.iter()
+                .find(|p| attr_value(p, "source_broker").as_deref() == Some(name))
+                .and_then(|p| p.get("asDouble"))
+                .and_then(|v| v.as_f64())
+        };
+        assert_eq!(by("neg"), Some(0.0));
+        assert_eq!(by("pos"), Some(4.0));
+        assert!(g.get("gauge").and_then(|d| d.get("aggregationTemporality")).is_none());
+    }
+
+    #[test]
+    fn start_never_exceeds_time_even_with_clock_skew() {
+        let mut r = populated();
+        r.created_unix_ns = 5_000;
+        let root = parse(&encode(&r, 1_000, Some(1)).unwrap());
+        for m in metric_list(&root) {
+            if kind_of(m) == "gauge" {
+                continue;
+            }
+            for p in points_of(m) {
+                let st: u64 = p.get("startTimeUnixNano").and_then(|v| v.as_str()).unwrap().parse().unwrap();
+                let t: u64 = p.get("timeUnixNano").and_then(|v| v.as_str()).unwrap().parse().unwrap();
+                assert!(st <= t, "{} start {st} > time {t}", name_of(m));
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_value_is_a_sum_with_signal_attribute() {
+        let r = populated();
+        let root = parse(&encode(&r, 1_000, Some(7)).unwrap());
+        let d = find(&root, "postoffice_otel_dropped_total").expect("dropped family");
+        assert_eq!(kind_of(d), "sum");
+        let p = &points_of(d)[0];
+        assert_eq!(attr_value(p, "signal").as_deref(), Some("metrics"));
+        assert_eq!(p.get("asDouble").and_then(|v| v.as_f64()), Some(7.0));
+        let none = parse(&encode(&r, 1_000, None).unwrap());
+        assert!(find(&none, "postoffice_otel_dropped_total").is_none());
+    }
+
+    #[test]
+    fn empty_registry_only_yields_payload_when_dropped_is_supplied() {
+        let r = registry();
+        assert!(encode(&r, 10, None).is_none());
+        let root = parse(&encode(&r, 10, Some(0)).unwrap());
+        let ms = metric_list(&root);
+        assert_eq!(ms.len(), 1);
+        assert_eq!(name_of(&ms[0]), "postoffice_otel_dropped_total");
+        assert_eq!(points_of(&ms[0])[0].get("asDouble").and_then(|v| v.as_f64()), Some(0.0));
+    }
+
+    #[test]
+    fn resource_attributes_sorted_scope_named_and_empty_metrics_omitted() {
+        let mut r = registry();
+        r.record_routed("a", "b", "success");
+        let snap = MetricsSnapshot::capture(&r);
+        let unsorted = vec![
+            ("z.key".to_string(), "1".to_string()),
+            ("a.key".to_string(), "2".to_string()),
+        ];
+        let text = String::from_utf8(encode_otlp_json(&snap, &unsorted, 10, None).unwrap()).unwrap();
+        let root = parse(&text);
+        let rm = &root.get("resourceMetrics").and_then(|v| v.as_array()).unwrap()[0];
+        let rk: Vec<String> = rm
+            .get("resource")
+            .and_then(|r| r.get("attributes"))
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|a| a.get("key").and_then(|k| k.as_str()).unwrap().to_string())
+            .collect();
+        assert_eq!(rk, s(&["a.key", "z.key"]));
+        let scope = rm
+            .get("scopeMetrics")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|sm| sm.get("scope"))
+            .and_then(|sc| sc.get("name"))
+            .and_then(|n| n.as_str());
+        assert_eq!(scope, Some("postoffice"));
+        let ms = metric_list(&root);
+        assert_eq!(ms.len(), 1, "empty families must be omitted");
+        assert_eq!(name_of(&ms[0]), "postoffice_messages_routed_total");
+    }
+
+    #[test]
+    fn hostile_label_text_round_trips() {
+        let nasty = "q\"b\\n\nl\r\t\u{1}\u{1f}end \u{e9}\u{4e2d}\u{1f600}";
+        let mut r = registry();
+        r.record_routed(nasty, nasty, nasty);
+        r.record_ingress(nasty, nasty, nasty);
+        let root = parse(&encode(&r, 10, None).unwrap());
+        let routed = find(&root, "postoffice_messages_routed_total").unwrap();
+        let p = &points_of(routed)[0];
+        for k in ["source_broker", "target_broker", "status"] {
+            assert_eq!(attr_value(p, k).as_deref(), Some(nasty), "{k}");
+        }
+        let ing = find(&root, "postoffice_ingress_total").unwrap();
+        assert_eq!(attr_value(&points_of(ing)[0], "rule").as_deref(), Some(nasty));
+    }
+
+    #[test]
+    fn encoding_same_snapshot_twice_is_byte_identical() {
+        let r = populated();
+        let snap = MetricsSnapshot::capture(&r);
+        let a = encode_otlp_json(&snap, &res(), 123, Some(2)).unwrap();
+        let b = encode_otlp_json(&snap, &res(), 123, Some(2)).unwrap();
+        assert_eq!(a, b);
     }
 }
