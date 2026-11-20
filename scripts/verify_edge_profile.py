@@ -437,6 +437,12 @@ def _run_loaded_worker_child(so_path_str: str, count: int, payload_bytes_len: in
     pnat._bind_signatures(lib)
     pnat._cached_lib = lib
 
+    # Exercise the native OTLP exporter (Phase 11, D-03): the endpoint is a refused
+    # loopback port so no real collector is contacted, and the short interval makes the
+    # exporter tick throughout the timed loop. Set before the engine is created.
+    os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://127.0.0.1:1"
+    os.environ["OTEL_METRIC_EXPORT_INTERVAL"] = "100"
+
     with tempfile.TemporaryDirectory(prefix="po-edge-loaded-") as tmpdir:
         disk_path = os.path.join(tmpdir, "store_forward.db")
         # Opt-in DiskStoreAndForward with 4 MB size cap and wear-aware batching
@@ -471,65 +477,75 @@ def _run_loaded_worker_child(so_path_str: str, count: int, payload_bytes_len: in
 
         payload = b"X" * payload_bytes_len
 
-        # Warmup loop (10 messages)
-        for i in range(10):
-            top = f"sensors/{i}/data"
-            trie.match(top)
-            ctx = MessageContext(broker="edge_source", topic=top, size=len(payload), payload=payload)
-            fw.evaluate(ctx)
-            engine.route("edge_source", top, payload)
-            queue.enqueue("upstream/data", payload)
-            store.append("upstream/data", payload)
-        queue.drain(limit=10)
-
-        # Timed benchmark loop
-        t0 = time.perf_counter()
-        for i in range(count):
-            top = f"sensors/{i % 64}/data"
-            trie.match(top)
-            ctx = MessageContext(broker="edge_source", topic=top, size=len(payload), payload=payload)
-            fw.evaluate(ctx)
-            engine.route("edge_source", top, payload)
-            queue.enqueue("upstream/data", payload)
-            store.append("upstream/data", payload)
-            if (i + 1) % 64 == 0:
-                queue.drain(limit=64)
-
-        queue.drain(limit=1000)
-        store.flush()
-        t1 = time.perf_counter()
-
-        # Read VmRSS from /proc/self/status
-        vm_rss_kb = None
-        vm_hwm_kb = None
+        # Starting the native metrics server also starts the OTLP exporter (OTEL_* above).
+        engine.start_metrics_server("127.0.0.1", 0)
         try:
-            with open("/proc/self/status", "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("VmRSS:"):
-                        vm_rss_kb = int(line.split()[1])
-                    elif line.startswith("VmHWM:"):
-                        vm_hwm_kb = int(line.split()[1])
-        except Exception:
-            pass
+            # Warmup loop (10 messages)
+            for i in range(10):
+                top = f"sensors/{i}/data"
+                trie.match(top)
+                ctx = MessageContext(broker="edge_source", topic=top, size=len(payload), payload=payload)
+                fw.evaluate(ctx)
+                engine.route("edge_source", top, payload)
+                queue.enqueue("upstream/data", payload)
+                store.append("upstream/data", payload)
+            queue.drain(limit=10)
 
-        if vm_rss_kb is None:
-            vm_rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Timed benchmark loop
+            t0 = time.perf_counter()
+            for i in range(count):
+                top = f"sensors/{i % 64}/data"
+                trie.match(top)
+                ctx = MessageContext(broker="edge_source", topic=top, size=len(payload), payload=payload)
+                fw.evaluate(ctx)
+                engine.route("edge_source", top, payload)
+                queue.enqueue("upstream/data", payload)
+                store.append("upstream/data", payload)
+                if (i + 1) % 64 == 0:
+                    queue.drain(limit=64)
 
-        dur = max(t1 - t0, 0.0001)
-        throughput = count / dur
-        rss_bytes = vm_rss_kb * 1024
+            queue.drain(limit=1000)
+            store.flush()
+            t1 = time.perf_counter()
 
-        result = {
-            "messages_processed": count,
-            "payload_bytes": payload_bytes_len,
-            "duration_sec": round(dur, 4),
-            "throughput_msg_per_sec": round(throughput, 1),
-            "loaded_rss_bytes": rss_bytes,
-            "loaded_rss_mb": round(rss_bytes / (1024.0 * 1024.0), 2),
-            "vm_rss_kb": vm_rss_kb,
-            "vm_hwm_kb": vm_hwm_kb,
-        }
-        print(json.dumps(result))
+            # The exporter is running if its self-metric family exists in the registry render.
+            otlp_exporter_active = "postoffice_otel_dropped_total" in engine.metrics_text()
+
+            # Read VmRSS from /proc/self/status
+            vm_rss_kb = None
+            vm_hwm_kb = None
+            try:
+                with open("/proc/self/status", "r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            vm_rss_kb = int(line.split()[1])
+                        elif line.startswith("VmHWM:"):
+                            vm_hwm_kb = int(line.split()[1])
+            except Exception:
+                pass
+
+            if vm_rss_kb is None:
+                vm_rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+            dur = max(t1 - t0, 0.0001)
+            throughput = count / dur
+            rss_bytes = vm_rss_kb * 1024
+
+            result = {
+                "messages_processed": count,
+                "payload_bytes": payload_bytes_len,
+                "duration_sec": round(dur, 4),
+                "throughput_msg_per_sec": round(throughput, 1),
+                "loaded_rss_bytes": rss_bytes,
+                "loaded_rss_mb": round(rss_bytes / (1024.0 * 1024.0), 2),
+                "vm_rss_kb": vm_rss_kb,
+                "vm_hwm_kb": vm_hwm_kb,
+                "otlp_exporter_active": otlp_exporter_active,
+            }
+            print(json.dumps(result))
+        finally:
+            # Never leave the exporter or metrics server thread behind.
+            engine.stop_metrics_server()
 
 
 def measure_loaded_workload(so_path: pathlib.Path, count: int = 2500) -> Dict[str, Any]:
@@ -606,7 +622,16 @@ def run_verification(
     )
     size_gate = bool(size_budget["passed"])
 
-    all_gates_passed = idle_rss_gate and loaded_rss_gate and throughput_gate and size_gate
+    # Fail closed: the budgets only count if the exporter was actually running (D-03).
+    otlp_exercised_gate = bool(loaded.get("otlp_exporter_active", False))
+
+    all_gates_passed = (
+        idle_rss_gate
+        and loaded_rss_gate
+        and throughput_gate
+        and size_gate
+        and otlp_exercised_gate
+    )
 
     report: Dict[str, Any] = {
         "profile": "edge",
@@ -633,6 +658,7 @@ def run_verification(
             "loaded_rss_gate": loaded_rss_gate,
             "throughput_gate": throughput_gate,
             "size_gate": size_gate,
+            "otlp_exercised_gate": otlp_exercised_gate,
             "all_gates_passed": all_gates_passed,
         },
     }
@@ -711,6 +737,7 @@ def main() -> int:
     else:
         size_detail = f"{size_budget['worker_stripped_bytes']} B worker; " + "; ".join(size_budget["reasons"])
     print(f"Size Budget:                 {size_detail} -> {'PASS' if report['gates']['size_gate'] else 'FAIL'}")
+    print(f"OTLP Exporter Exercised:     {report['loaded_workload'].get('otlp_exporter_active', False)} -> {'PASS' if report['gates']['otlp_exercised_gate'] else 'FAIL'}")
     print(f"All Gates Passed:            {report['all_gates_passed']}")
     print(f"Report written to:           {args.output}")
     print("================================================================================")
