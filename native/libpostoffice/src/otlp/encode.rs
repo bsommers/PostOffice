@@ -652,4 +652,132 @@ mod tests {
         let b = encode_otlp_json(&snap, &res(), 123, Some(2)).unwrap();
         assert_eq!(a, b);
     }
+
+    fn full() -> MetricsRegistry {
+        let mut r = populated();
+        r.observe_duration("src", 0.001);
+        r.observe_duration("src", 0.2);
+        r.observe_duration("src", 20.0);
+        r
+    }
+
+    #[test]
+    fn histogram_point_has_count_sum_bounds_and_15_string_buckets() {
+        let r = full();
+        let root = parse(&encode(&r, 5_000, None).unwrap());
+        let h = find(&root, "postoffice_routing_duration_seconds").expect("histogram");
+        assert_eq!(kind_of(h), "histogram");
+        assert!(h.get("histogram").and_then(|d| d.get("isMonotonic")).is_none());
+        assert_eq!(
+            h.get("histogram")
+                .and_then(|d| d.get("aggregationTemporality"))
+                .and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        let pts = points_of(h);
+        assert_eq!(pts.len(), 1);
+        let p = &pts[0];
+        assert_eq!(attr_keys(p), s(&["source_broker"]));
+        assert_eq!(p.get("count").and_then(|v| v.as_str()), Some("3"));
+        let sum = p.get("sum").and_then(|v| v.as_f64()).unwrap();
+        assert!((sum - 20.201).abs() < 1e-9, "sum {sum}");
+        assert!(p.get("startTimeUnixNano").and_then(|v| v.as_str()).is_some());
+        assert!(p.get("timeUnixNano").and_then(|v| v.as_str()).is_some());
+        let bounds: Vec<f64> = p
+            .get("explicitBounds")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|b| b.as_f64().unwrap())
+            .collect();
+        assert_eq!(bounds, crate::engine::DURATION_BUCKET_BOUNDS.to_vec());
+        let counts: Vec<String> = p
+            .get("bucketCounts")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().expect("bucket count must be a string").to_string())
+            .collect();
+        assert_eq!(counts.len(), 15);
+        assert_eq!(counts[0], "1");
+        let idx_025 = bounds.iter().position(|b| *b == 0.25).unwrap();
+        assert_eq!(counts[idx_025], "1");
+        assert_eq!(counts[14], "1");
+        let total: u64 = counts.iter().map(|c| c.parse::<u64>().unwrap()).sum();
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn registry_without_histograms_omits_the_metric() {
+        let r = populated();
+        let root = parse(&encode(&r, 5_000, None).unwrap());
+        assert!(find(&root, "postoffice_routing_duration_seconds").is_none());
+    }
+
+    #[test]
+    fn golden_family_table_matches_parity_exactly() {
+        let r = full();
+        let root = parse(&encode(&r, 9_000, Some(3)).unwrap());
+        let got: Vec<(String, &str, Vec<String>)> = metric_list(&root)
+            .iter()
+            .map(|m| {
+                let mut keys = attr_keys(&points_of(m)[0]);
+                keys.sort();
+                (name_of(m).to_string(), kind_of(m), keys)
+            })
+            .collect();
+        let want: Vec<(String, &str, Vec<String>)> = vec![
+            ("postoffice_messages_routed_total", "sum", s(&["source_broker", "status", "target_broker"])),
+            ("postoffice_routing_errors_total", "sum", s(&["error_type", "source_broker"])),
+            ("postoffice_routing_duration_seconds", "histogram", s(&["source_broker"])),
+            ("postoffice_dlq_messages_total", "sum", s(&["dlq_broker", "dlq_topic", "source_broker"])),
+            ("postoffice_dlq_refused_total", "sum", s(&["reason", "source_broker"])),
+            ("postoffice_ingress_total", "sum", s(&["action", "rule", "source_broker"])),
+            ("postoffice_sender_events_total", "sum", s(&["category", "source_broker"])),
+            ("postoffice_inflight_messages", "gauge", s(&["source_broker"])),
+            ("postoffice_control_events_total", "sum", s(&["result"])),
+            ("postoffice_otel_dropped_total", "sum", s(&["signal"])),
+        ]
+        .into_iter()
+        .map(|(n, k, a)| (n.to_string(), k, a))
+        .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn randomized_hostile_labels_always_produce_valid_json() {
+        let alphabet: Vec<char> = "ab\"\\\n\r\t\u{0}\u{1}\u{1f}\u{7f}\u{e9}\u{4e2d}\u{1f600}{}[],: /"
+            .chars()
+            .collect();
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..200 {
+            let mut word = || {
+                let n = 1 + next() % 12;
+                (0..n).map(|_| alphabet[next() % alphabet.len()]).collect::<String>()
+            };
+            let (a, b, c, d) = (word(), word(), word(), word());
+            let mut r = registry();
+            r.record_routed(&a, &b, &c);
+            r.record_error(&a, &d);
+            r.record_dlq(&a, &b, &c);
+            r.record_dlq_refused(&a, &d);
+            r.record_ingress(&a, &c, &d);
+            r.record_sender_event(&a, &b);
+            r.record_control_event(&d);
+            r.inflight_begin(&a);
+            r.observe_duration(&a, 0.3);
+            let text = encode(&r, 42, Some(1)).unwrap();
+            let root = parse(&text);
+            let routed = find(&root, "postoffice_messages_routed_total").unwrap();
+            assert_eq!(attr_value(&points_of(routed)[0], "source_broker").as_deref(), Some(a.as_str()));
+            let hist = find(&root, "postoffice_routing_duration_seconds").unwrap();
+            assert_eq!(attr_value(&points_of(hist)[0], "source_broker").as_deref(), Some(a.as_str()));
+        }
+    }
 }
