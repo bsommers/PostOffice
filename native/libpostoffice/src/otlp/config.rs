@@ -238,6 +238,180 @@ fn parse_positive_u64(raw: &str) -> Option<u64> {
     }
 }
 
+const MAX_KV_ENTRIES: usize = 64;
+const MAX_KV_LEN: usize = 4096;
+const RESERVED_HEADERS: [&str; 5] = [
+    "content-type",
+    "content-length",
+    "host",
+    "connection",
+    "transfer-encoding",
+];
+
+/// RFC 7230 token: non-empty, only `!#$%&'*+-.^_`|~` and ASCII alphanumerics.
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn has_control(s: &str) -> bool {
+    s.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes like Python `urllib.parse.unquote`: a malformed `%` sequence stays literal and
+/// every run of escaped bytes is decoded as UTF-8 with replacement characters.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut run: Vec<u8> = Vec::new();
+    // Start of the pending literal text; always a char boundary (it only moves past `%XX`).
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let escaped = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                (Some(h), Some(l)) => Some(h * 16 + l),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match escaped {
+            Some(byte) => {
+                if run.is_empty() {
+                    out.push_str(raw.get(literal_start..i).unwrap_or(""));
+                }
+                run.push(byte);
+                i += 3;
+                literal_start = i;
+            }
+            None => {
+                if !run.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(&run));
+                    run.clear();
+                }
+                i += 1;
+            }
+        }
+    }
+    if !run.is_empty() {
+        out.push_str(&String::from_utf8_lossy(&run));
+    }
+    out.push_str(raw.get(literal_start..).unwrap_or(""));
+    out
+}
+
+/// True for a latin-1 encodable string (every char at most U+00FF).
+fn is_latin1(s: &str) -> bool {
+    s.chars().all(|c| (c as u32) <= 0xff)
+}
+
+/// Parses `k=v,k2=v2` (W3C baggage style). Unsafe or malformed entries are skipped with one
+/// warning naming only the kind and 1-based position, never a value.
+fn parse_kv_list(raw: &str, is_header: bool) -> (Vec<(String, String)>, Vec<String>) {
+    let kind = if is_header { "header" } else { "resource attribute" };
+    let mut result: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (index, entry) in raw.split(',').enumerate() {
+        let position = index + 1;
+        if entry.trim().is_empty() {
+            continue;
+        }
+        if position > MAX_KV_ENTRIES {
+            warnings.push(format!(
+                "OTLP {kind} entries beyond the first {MAX_KV_ENTRIES} are ignored"
+            ));
+            break;
+        }
+        let mut reason: Option<&str> = None;
+        let mut key = String::new();
+        let mut value = String::new();
+        if entry.len() > MAX_KV_LEN && entry.chars().count() > MAX_KV_LEN {
+            reason = Some("too long");
+        } else if let Some((raw_key, raw_value)) = entry.split_once('=') {
+            key = raw_key.trim().to_string();
+            value = percent_decode(raw_value.trim());
+            if !is_token(&key) {
+                reason = Some("invalid name");
+            } else if has_control(&value) {
+                reason = Some("control characters in value");
+            } else if is_header && RESERVED_HEADERS.contains(&key.to_ascii_lowercase().as_str()) {
+                reason = Some("reserved name");
+            } else if is_header && !is_latin1(&value) {
+                reason = Some("unencodable value");
+            }
+        } else {
+            reason = Some("missing '='");
+        }
+        if let Some(reason) = reason {
+            warnings.push(format!("OTLP {kind} entry {position} skipped ({reason})"));
+            continue;
+        }
+        if is_header {
+            result.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+            result.push((key, value));
+        } else {
+            set_attribute(&mut result, &key, value);
+        }
+    }
+    (result, warnings)
+}
+
+/// Inserts or replaces (exact key) an attribute.
+fn set_attribute(list: &mut Vec<(String, String)>, key: &str, value: String) {
+    match list.iter_mut().find(|(k, _)| k == key) {
+        Some(slot) => slot.1 = value,
+        None => list.push((key.to_string(), value)),
+    }
+}
+
+fn set_attribute_default(list: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if !list.iter().any(|(k, _)| k == key) {
+        list.push((key.to_string(), value.to_string()));
+    }
+}
+
+/// Metrics headers override generic ones per lower-cased name; generic order is kept.
+fn merge_headers(
+    generic: Vec<(String, String)>,
+    specific: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = generic
+        .into_iter()
+        .filter(|(k, _)| !specific.iter().any(|(s, _)| s.eq_ignore_ascii_case(k)))
+        .collect();
+    merged.extend(specific);
+    merged
+}
+
 impl OtlpConfig {
     /// Pure parse of the `OTEL_*` variables (mirrors `otel/config.py`).
     pub fn parse(lookup: &dyn Fn(&str) -> Option<String>) -> ConfigOutcome {
@@ -320,18 +494,31 @@ impl OtlpConfig {
             },
         };
 
-        let service_name = first_nonempty(lookup, &["OTEL_SERVICE_NAME"])
-            .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string());
-        let mut resource_attributes = vec![
-            ("service.name".to_string(), service_name),
-            ("telemetry.sdk.language".to_string(), SDK_LANGUAGE.to_string()),
-        ];
+        let mut kv = |name: &str, is_header: bool| {
+            let raw = first_nonempty(lookup, &[name]).unwrap_or_default();
+            let (entries, kv_warnings) = parse_kv_list(&raw, is_header);
+            warnings.extend(kv_warnings);
+            entries
+        };
+        let generic_headers = kv("OTEL_EXPORTER_OTLP_HEADERS", true);
+        let metrics_headers = kv("OTEL_EXPORTER_OTLP_METRICS_HEADERS", true);
+        let mut resource_attributes = kv("OTEL_RESOURCE_ATTRIBUTES", false);
+        let headers = merge_headers(generic_headers, metrics_headers);
+        if let Some(name) = first_nonempty(lookup, &["OTEL_SERVICE_NAME"]) {
+            set_attribute(&mut resource_attributes, "service.name", name);
+        }
+        set_attribute_default(
+            &mut resource_attributes,
+            "service.name",
+            DEFAULT_SERVICE_NAME,
+        );
+        set_attribute_default(&mut resource_attributes, "telemetry.sdk.language", SDK_LANGUAGE);
         resource_attributes.sort_by(|a, b| a.0.cmp(&b.0));
 
         ConfigOutcome {
             config: Some(OtlpConfig {
                 endpoint,
-                headers: Vec::new(),
+                headers,
                 resource_attributes,
                 interval_ms,
                 timeout_ms,
@@ -450,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn redact_endpoint_keeps_only_scheme_host_port() {
+    fn redaction_keeps_only_scheme_host_port() {
         assert_eq!(
             redact_endpoint("http://user:pw@host:99/a?b=c"),
             "http://host:99"
@@ -696,6 +883,266 @@ mod tests {
         assert_eq!(out.warnings.len(), 1);
         assert!(out.warnings[0].contains("JSON"));
         assert!(!out.warnings[0].contains("r3dact"));
+    }
+
+    const HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
+    const METRICS_HEADERS: &str = "OTEL_EXPORTER_OTLP_METRICS_HEADERS";
+    const ATTRS: &str = "OTEL_RESOURCE_ATTRIBUTES";
+
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect()
+    }
+
+    fn headers_of(raw: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let out = run(&with_base(&[(HEADERS, raw)]));
+        (out.config.expect("cfg").headers, out.warnings)
+    }
+
+    fn attrs_of(extra: &[(&str, &str)]) -> (Vec<(String, String)>, Vec<String>) {
+        let out = run(&with_base(extra));
+        (out.config.expect("cfg").resource_attributes, out.warnings)
+    }
+
+    fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn headers_parse_strip_and_percent_decode() {
+        let (h, w) = headers_of("x-api-key=k1, authorization=Bearer%20tok");
+        assert_eq!(h, pairs(&[("x-api-key", "k1"), ("authorization", "Bearer tok")]));
+        assert!(w.is_empty());
+        assert_eq!(headers_of("k1=alpha, k2 = beta").0, pairs(&[("k1", "alpha"), ("k2", "beta")]));
+        assert_eq!(headers_of("a=b%20c").0, pairs(&[("a", "b c")]));
+        assert_eq!(headers_of("a=%e2%82").0.len(), 0, "invalid utf-8 decodes to U+FFFD, not latin-1");
+    }
+
+    #[test]
+    fn header_value_keeps_everything_after_first_equals() {
+        assert_eq!(
+            headers_of("Authorization=Basic abc==").0,
+            pairs(&[("Authorization", "Basic abc==")])
+        );
+    }
+
+    #[test]
+    fn metrics_headers_override_generic_per_name_case_insensitively() {
+        let out = run(&with_base(&[
+            (HEADERS, "X-Tenant=a,keep=1"),
+            (METRICS_HEADERS, "x-tenant=b"),
+        ]));
+        assert_eq!(
+            out.config.unwrap().headers,
+            pairs(&[("keep", "1"), ("x-tenant", "b")])
+        );
+    }
+
+    #[test]
+    fn later_duplicate_header_in_one_list_wins_any_case() {
+        assert_eq!(
+            headers_of("X-A=1,y=2,x-a=3").0,
+            pairs(&[("y", "2"), ("x-a", "3")])
+        );
+    }
+
+    #[test]
+    fn malformed_header_entries_are_skipped_with_one_warning_each() {
+        let long = format!("x-c={}", "a".repeat(4100));
+        let cases: [(&str, String); 8] = [
+            ("noequals", "noequals".to_string()),
+            ("emptykey", "=v".to_string()),
+            ("badtoken", "bad key=v".to_string()),
+            ("crlf", "x-a=v%0D%0Ax-evil: 1".to_string()),
+            ("ctrl", "x-b=v%01".to_string()),
+            ("toolong", long),
+            ("nonlatin", "x-d=%E2%82%AC".to_string()),
+            ("literal-ctrl", "x-e=a\u{1}b".to_string()),
+        ];
+        for (name, raw) in cases {
+            let (h, w) = headers_of(&format!("{raw},good=1"));
+            assert_eq!(h, pairs(&[("good", "1")]), "{name}");
+            assert_eq!(w.len(), 1, "{name}: {w:?}");
+            assert!(w[0].contains("header") && w[0].contains('1'), "{name}: {w:?}");
+        }
+        // Position is 1-based and counts the slot, not the surviving entry.
+        let (_, w) = headers_of("a=1,,bad key=2");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("entry 3"), "{w:?}");
+    }
+
+    #[test]
+    fn latin1_header_values_up_to_u00ff_are_accepted() {
+        assert_eq!(headers_of("x=%C3%A9").0, pairs(&[("x", "\u{e9}")]));
+        assert_eq!(headers_of("x=%C3%BF").0, pairs(&[("x", "\u{ff}")]));
+        assert_eq!(headers_of("x=%C4%80").0.len(), 0);
+    }
+
+    #[test]
+    fn reserved_header_names_are_skipped_any_case() {
+        let raw = "Content-Type=x,CONTENT-LENGTH=1,Host=evil,connection=keep-alive,\
+                   Transfer-Encoding=chunked,ok=1";
+        let (h, w) = headers_of(raw);
+        assert_eq!(h, pairs(&[("ok", "1")]));
+        assert_eq!(w.len(), 5);
+    }
+
+    #[test]
+    fn blank_header_entries_are_silent() {
+        let (h, w) = headers_of("a=1, ,,  ,b=2");
+        assert_eq!(h, pairs(&[("a", "1"), ("b", "2")]));
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn entries_beyond_the_64th_are_ignored_with_one_warning() {
+        let raw = (0..70).map(|i| format!("k{i}=v{i}")).collect::<Vec<_>>().join(",");
+        let (h, w) = headers_of(&raw);
+        assert_eq!(h.len(), 64);
+        assert!(h.iter().any(|(k, _)| k == "k63"));
+        assert!(!h.iter().any(|(k, _)| k == "k64"));
+        assert_eq!(w.len(), 1, "{w:?}");
+        // Blank slots count towards the position, exactly like config.py.
+        let raw = format!("{}k=1", ",".repeat(64));
+        let (h, w) = headers_of(&raw);
+        assert!(h.is_empty());
+        assert_eq!(w.len(), 1);
+        // Trailing blanks past the cap warn nothing.
+        let raw = format!("k=1{}", ",".repeat(100));
+        assert!(headers_of(&raw).1.is_empty());
+    }
+
+    #[test]
+    fn entry_length_cap_is_4096_characters_inclusive() {
+        let ok = format!("k={}", "a".repeat(4094));
+        assert_eq!(ok.chars().count(), 4096);
+        assert_eq!(headers_of(&ok).0.len(), 1);
+        let too_long = format!("k={}", "a".repeat(4095));
+        let (h, w) = headers_of(&too_long);
+        assert!(h.is_empty() && w.len() == 1);
+    }
+
+    #[test]
+    fn resource_attributes_parse_decode_and_sort() {
+        let (a, w) = attrs_of(&[(ATTRS, "team=a%20b,deployment.environment=ci")]);
+        assert!(w.is_empty());
+        assert_eq!(attr(&a, "deployment.environment"), Some("ci"));
+        assert_eq!(attr(&a, "team"), Some("a b"));
+        let keys: Vec<&String> = a.iter().map(|(k, _)| k).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn service_name_precedence_and_sdk_language_default() {
+        let (a, _) = attrs_of(&[]);
+        assert_eq!(attr(&a, "service.name"), Some("postoffice"));
+        assert_eq!(attr(&a, "telemetry.sdk.language"), Some("rust"));
+        let (a, _) = attrs_of(&[(ATTRS, "service.name=from-attrs")]);
+        assert_eq!(attr(&a, "service.name"), Some("from-attrs"));
+        let (a, _) = attrs_of(&[(ATTRS, "service.name=from-attrs"), ("OTEL_SERVICE_NAME", "from-env")]);
+        assert_eq!(attr(&a, "service.name"), Some("from-env"));
+        assert_eq!(a.iter().filter(|(k, _)| k == "service.name").count(), 1);
+        let (a, _) = attrs_of(&[(ATTRS, "service.name=from-attrs"), ("OTEL_SERVICE_NAME", "  ")]);
+        assert_eq!(attr(&a, "service.name"), Some("from-attrs"));
+        let (a, _) = attrs_of(&[(ATTRS, "telemetry.sdk.language=custom")]);
+        assert_eq!(attr(&a, "telemetry.sdk.language"), Some("custom"));
+    }
+
+    #[test]
+    fn malformed_resource_entries_skipped_and_reserved_names_allowed() {
+        let (a, w) = attrs_of(&[(ATTRS, "noequals,=v,ok=1,bad key=x,ctl=v%0A")]);
+        assert_eq!(attr(&a, "ok"), Some("1"));
+        assert_eq!(attr(&a, "ctl"), None);
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w.iter().all(|m| m.contains("resource attribute")));
+        let (a, w) = attrs_of(&[(ATTRS, "host=h1,x=\u{20ac}")]);
+        assert_eq!(attr(&a, "host"), Some("h1"));
+        assert_eq!(attr(&a, "x"), Some("\u{20ac}"));
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn no_warning_contains_header_attribute_or_url_secrets() {
+        let mut all: Vec<String> = Vec::new();
+        for interval in ["r3dact", "100"] {
+            let out = run(&[
+                (GENERIC, "http://h:4318"),
+                (HEADERS, "Authorization=s3cret,bad key=s3cret,x=s3cret%0A,host=s3cret"),
+                (METRICS_HEADERS, "y=s3cret\u{1},z=%E2%82%ACs3cret"),
+                (ATTRS, "tok=r3dact,noeq,bad key=r3dact,c=r3dact%0A"),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "weird-r3dact"),
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "r3dact"),
+                ("OTEL_METRIC_EXPORT_INTERVAL", interval),
+            ]);
+            all.extend(out.warnings);
+        }
+        for url in [
+            "http://u53r:p4ss@h:4318/p4th?qu3ry=1",
+            "https://u53r:p4ss@h:4318/p4th?qu3ry=1",
+            "ftp://u53r:p4ss@h:4318/p4th?qu3ry=1",
+            "http://h:99999/p4th?qu3ry=1",
+        ] {
+            all.extend(run(&[(METRICS, url)]).warnings);
+        }
+        assert!(all.len() >= 10);
+        for w in &all {
+            for secret in ["s3cret", "r3dact", "u53r", "p4ss", "p4th", "qu3ry"] {
+                assert!(!w.contains(secret), "{w}");
+            }
+        }
+    }
+
+    #[test]
+    fn debug_output_of_outcome_has_no_secret_in_warnings_only() {
+        // Config values themselves are data for the transport; warnings are the log surface.
+        let out = run(&with_base(&[(HEADERS, "k=s3cret,bad key=s3cret")]));
+        assert!(format!("{:?}", out.warnings).find("s3cret").is_none());
+    }
+
+    #[test]
+    fn hostile_lists_never_panic() {
+        let big = "a".repeat(1 << 20);
+        let commas = ",".repeat(5000);
+        let many = (0..5000).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join(",");
+        let hostile: Vec<String> = vec![
+            format!("k={big}"),
+            commas,
+            many,
+            "k=\u{0}".to_string(),
+            "\u{0}=v".to_string(),
+            "k=%4".to_string(),
+            "k=%".to_string(),
+            "k=%%%".to_string(),
+            "k=%zz%0".to_string(),
+            "k=%ff%fe%80".to_string(),
+            "k=%E2%82".to_string(),
+            "\u{65e5}\u{672c}=v".to_string(),
+            "k=\u{65e5}\u{672c}\u{1f600}%".to_string(),
+            "=".to_string(),
+            "==".to_string(),
+            ",=,=,".to_string(),
+        ];
+        for h in &hostile {
+            for var in [HEADERS, METRICS_HEADERS, ATTRS, "OTEL_SERVICE_NAME"] {
+                let out = run(&with_base(&[(var, h.as_str())]));
+                assert!(out.config.is_some(), "export stays on for bad list input");
+            }
+        }
+    }
+
+    #[test]
+    fn unquote_semantics_match_python() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%41%4a"), "AJ");
+        assert_eq!(percent_decode("%E2%82%AC"), "\u{20ac}");
+        assert_eq!(percent_decode("%ff"), "\u{fffd}");
+        assert_eq!(percent_decode("\u{20ac}%41"), "\u{20ac}A");
+        assert_eq!(percent_decode("%E2\u{20ac}"), "\u{fffd}\u{20ac}");
     }
 
     #[test]
