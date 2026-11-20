@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::{DurationHistogram, MetricsRegistry};
+use crate::engine::{DurationHistogram, MetricsRegistry, DURATION_BUCKET_BOUNDS};
 use crate::json::write_escaped_str;
 
 /// `AGGREGATION_TEMPORALITY_CUMULATIVE`.
@@ -147,6 +147,64 @@ fn gauge_metric(name: &str, points: &[Point<'_>], now_ns: u64) -> Option<String>
     Some(out)
 }
 
+/// A cumulative Histogram metric (one point per `source_broker`), or `None` when no point
+/// has a finite sum. Counts are per bucket (not cumulative): 14 finite buckets plus the
+/// overflow bucket `count - sum(finite)`.
+fn histogram_metric(
+    name: &str,
+    hists: &BTreeMap<String, DurationHistogram>,
+    start_ns: u64,
+    now_ns: u64,
+) -> Option<String> {
+    let mut points: Vec<String> = Vec::new();
+    for (sb, h) in hists {
+        let mut p = String::new();
+        p.push_str("{\"attributes\":");
+        push_attributes(&mut p, &[("source_broker", sb.as_str())]);
+        p.push_str(",\"startTimeUnixNano\":");
+        push_u64_string(&mut p, start_ns);
+        p.push_str(",\"timeUnixNano\":");
+        push_u64_string(&mut p, now_ns);
+        p.push_str(",\"count\":");
+        push_u64_string(&mut p, h.count());
+        p.push_str(",\"sum\":");
+        if !push_f64(&mut p, h.sum()) {
+            continue;
+        }
+        p.push_str(",\"bucketCounts\":[");
+        let finite_total = h
+            .bucket_counts()
+            .iter()
+            .fold(0u64, |acc, c| acc.saturating_add(*c));
+        for c in h.bucket_counts() {
+            push_u64_string(&mut p, *c);
+            p.push(',');
+        }
+        push_u64_string(&mut p, h.count().saturating_sub(finite_total));
+        p.push_str("],\"explicitBounds\":[");
+        for (i, bound) in DURATION_BUCKET_BOUNDS.iter().enumerate() {
+            if i > 0 {
+                p.push(',');
+            }
+            push_f64(&mut p, *bound);
+        }
+        p.push_str("]}");
+        points.push(p);
+    }
+    if points.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str("{\"name\":");
+    push_string_value(&mut out, name);
+    out.push_str(",\"histogram\":{\"aggregationTemporality\":");
+    out.push_str(&CUMULATIVE.to_string());
+    out.push_str(",\"dataPoints\":[");
+    out.push_str(&points.join(","));
+    out.push_str("]}}");
+    Some(out)
+}
+
 /// Encodes an `ExportMetricsServiceRequest` as compact UTF-8 JSON; `None` when there is
 /// nothing to send. Never panics.
 pub fn encode_otlp_json(
@@ -197,7 +255,12 @@ pub fn encode_otlp_json(
         now_unix_ns,
     ));
 
-    // Histogram `postoffice_routing_duration_seconds` is added by Task 2 of plan 11-04.
+    metrics.extend(histogram_metric(
+        "postoffice_routing_duration_seconds",
+        &snap.routing_duration,
+        start_ns,
+        now_unix_ns,
+    ));
 
     let dlq: Vec<Point<'_>> = snap
         .dlq_messages

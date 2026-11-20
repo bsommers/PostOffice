@@ -283,6 +283,21 @@ impl DurationHistogram {
         self.sum += v;
         self.count += 1;
     }
+
+    /// Non-cumulative counts per finite bucket (the overflow bucket is `count - sum`).
+    pub fn bucket_counts(&self) -> &[u64; 14] {
+        &self.buckets
+    }
+
+    /// Sum of all observed durations in seconds.
+    pub fn sum(&self) -> f64 {
+        self.sum
+    }
+
+    /// Number of observations (includes the overflow bucket).
+    pub fn count(&self) -> u64 {
+        self.count
+    }
 }
 
 pub struct MetricsRegistry {
