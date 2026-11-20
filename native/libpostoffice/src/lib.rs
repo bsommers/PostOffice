@@ -10,6 +10,7 @@ pub mod engine;
 pub mod firewall;
 pub mod governor;
 pub mod json;
+pub mod otlp;
 pub mod queue;
 pub mod redis_sync;
 pub mod signing;
