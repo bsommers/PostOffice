@@ -300,6 +300,9 @@ pub struct MetricsRegistry {
     pub ingress: BTreeMap<(String, String, String), u64>,
     pub sender_events: BTreeMap<(String, String), u64>,
     pub control_events: BTreeMap<String, u64>,
+    /// `postoffice_otel_dropped_total{signal="metrics"}`; `None` (family not rendered) until
+    /// the OTLP exporter has been started, and kept after it stops (matches Python).
+    pub otel_dropped: Option<Arc<AtomicU64>>,
 }
 
 impl MetricsRegistry {
@@ -320,7 +323,16 @@ impl MetricsRegistry {
             ingress: BTreeMap::new(),
             sender_events: BTreeMap::new(),
             control_events: BTreeMap::new(),
+            otel_dropped: None,
         }
+    }
+
+    /// Returns the shared dropped-batch counter, creating it on first use.
+    pub fn ensure_otel_dropped(&mut self) -> Arc<AtomicU64> {
+        Arc::clone(
+            self.otel_dropped
+                .get_or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
     }
 
     fn label(&mut self, dim: &str, val: &str) -> String {
@@ -514,6 +526,15 @@ impl MetricsRegistry {
                 "postoffice_control_events_total{{result=\"{}\"}} {}.0\n",
                 escape_str_inner(res),
                 count
+            ));
+        }
+
+        if let Some(dropped) = &self.otel_dropped {
+            out.push_str("# HELP postoffice_otel_dropped_total Telemetry export batches dropped before delivery, by signal\n");
+            out.push_str("# TYPE postoffice_otel_dropped_total counter\n");
+            out.push_str(&format!(
+                "postoffice_otel_dropped_total{{signal=\"metrics\"}} {}.0\n",
+                dropped.load(Ordering::Relaxed)
             ));
         }
 
@@ -2022,7 +2043,10 @@ impl Engine {
             return true;
         }
         self.otlp = None;
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.metrics.ensure_otel_dropped()
+        };
         match ExporterHandle::start(cfg, opts, Arc::clone(&self.state), dropped) {
             Ok(handle) => {
                 self.otlp = Some(handle);
