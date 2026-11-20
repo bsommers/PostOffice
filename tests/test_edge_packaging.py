@@ -86,7 +86,9 @@ class TestEdgePackaging(unittest.TestCase):
             self.assertTrue(gates["loaded_rss_gate"])
             self.assertTrue(gates["throughput_gate"])
             self.assertTrue(gates["size_gate"])
+            self.assertTrue(gates["otlp_exercised_gate"])
             self.assertTrue(gates["all_gates_passed"])
+            self.assertTrue(report["loaded_workload"]["otlp_exporter_active"])
 
     def test_edge_profile_verification_via_cli_subprocess(self) -> None:
         with tempfile.TemporaryDirectory(prefix="po-edge-cli-") as tmpdir:
@@ -113,6 +115,7 @@ class TestEdgePackaging(unittest.TestCase):
             self.assertLess(data["loaded_rss_mb"], 128.0)
             self.assertGreaterEqual(data["throughput_msg_per_sec"], 1000.0)
             self.assertTrue(data["gates"]["size_gate"])
+            self.assertTrue(data["gates"]["otlp_exercised_gate"])
 
     def test_persisted_benchmark_report_satisfies_edge_slos(self) -> None:
         self.assertTrue(REPORT_PATH.is_file(), f"Missing persisted report at {REPORT_PATH}")
@@ -126,6 +129,18 @@ class TestEdgePackaging(unittest.TestCase):
         self.assertTrue(data["gates"]["idle_rss_gate"])
         self.assertTrue(data["gates"]["loaded_rss_gate"])
         self.assertTrue(data["gates"]["throughput_gate"])
+        self.assertTrue(data["gates"]["size_gate"])
+        self.assertTrue(data["gates"]["otlp_exercised_gate"])
+        self.assertTrue(data["loaded_workload"]["otlp_exporter_active"])
+
+        # Stripped worker stays under 1 MiB and growth over the baseline is capped.
+        self.assertLess(
+            data["binary_sizes"]["worker_binary_stripped_bytes"], 1024 * 1024
+        )
+        budget = data["size_budget"]
+        self.assertTrue(budget["passed"])
+        self.assertLessEqual(budget["worker_delta_bytes"], 128 * 1024)
+        self.assertLessEqual(budget["lib_delta_bytes"], 128 * 1024)
 
 
 if __name__ == "__main__":

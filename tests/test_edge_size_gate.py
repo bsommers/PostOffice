@@ -221,7 +221,7 @@ class RunVerificationSizeGateTests(unittest.TestCase):
     }
     EXISTING_GATE_KEYS = {"idle_rss_gate", "loaded_rss_gate", "throughput_gate", "all_gates_passed"}
 
-    def _run(self, worker: int, lib: int, baseline_text):
+    def _run(self, worker: int, lib: int, baseline_text, otlp_active=True):
         """Runs run_verification with mocks; returns (report, written_report_path_contents)."""
 
         def sizes(stripped: int) -> dict:
@@ -248,6 +248,8 @@ class RunVerificationSizeGateTests(unittest.TestCase):
             "throughput_target_msg_per_sec": 1000.0,
             "passed": True,
         }
+        if otlp_active is not None:
+            loaded["otlp_exporter_active"] = otlp_active
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = pathlib.Path(tmp)
             baseline_path = tmp_p / "baseline.json"
@@ -292,6 +294,44 @@ class RunVerificationSizeGateTests(unittest.TestCase):
         self.assertTrue(report["gates"]["loaded_rss_gate"])
         self.assertTrue(report["gates"]["throughput_gate"])
         self.assertTrue(report["size_budget"]["reasons"])
+
+    def test_otlp_exercised_gate_passes_when_exporter_active(self) -> None:
+        report, written = self._run(500_000, 900_000, json.dumps(_baseline()))
+        self.assertTrue(report["gates"]["otlp_exercised_gate"])
+        self.assertTrue(written["gates"]["otlp_exercised_gate"])
+        self.assertTrue(report["all_gates_passed"])
+
+    def test_otlp_exercised_gate_false_fails_all_gates(self) -> None:
+        report, written = self._run(
+            500_000, 900_000, json.dumps(_baseline()), otlp_active=False
+        )
+        self.assertFalse(report["gates"]["otlp_exercised_gate"])
+        self.assertFalse(report["all_gates_passed"])
+        self.assertFalse(report["gates"]["all_gates_passed"])
+        self.assertFalse(written["all_gates_passed"])
+        # every other gate is untouched
+        self.assertTrue(report["gates"]["size_gate"])
+        self.assertTrue(report["gates"]["idle_rss_gate"])
+        self.assertTrue(report["gates"]["loaded_rss_gate"])
+        self.assertTrue(report["gates"]["throughput_gate"])
+
+    def test_otlp_exercised_gate_fails_closed_when_key_missing(self) -> None:
+        report, _ = self._run(
+            500_000, 900_000, json.dumps(_baseline()), otlp_active=None
+        )
+        self.assertFalse(report["gates"]["otlp_exercised_gate"])
+        self.assertFalse(report["all_gates_passed"])
+
+    def test_cli_summary_prints_otlp_line(self) -> None:
+        report, _ = self._run(500_000, 900_000, json.dumps(_baseline()))
+        with mock.patch.object(vep, "run_verification", return_value=report), mock.patch.object(
+            sys, "argv", ["verify_edge_profile.py", "--skip-build"]
+        ), mock.patch("builtins.print") as printed:
+            vep.main()
+        lines = [str(c.args[0]) for c in printed.call_args_list if c.args]
+        otlp_lines = [ln for ln in lines if ln.startswith("OTLP Exporter")]
+        self.assertEqual(len(otlp_lines), 1)
+        self.assertIn("PASS", otlp_lines[0])
 
     def test_missing_baseline_fails_closed(self) -> None:
         report, _ = self._run(500_000, 900_000, None)
