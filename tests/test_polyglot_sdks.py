@@ -110,7 +110,12 @@ class TestPolyglotSDKs(unittest.TestCase):
         """Run Rust client SDK tests against conformance vectors."""
         manifest = REPO_ROOT / "sdks" / "rust" / "Cargo.toml"
         env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = "/tmp/po-target-rust-sdk"
+        if not env.get("CARGO_TARGET_DIR"):
+            env["CARGO_TARGET_DIR"] = (
+                "/datanapps/cargo-target/po-target-rust-sdk"
+                if os.path.isdir("/datanapps")
+                else os.path.join(tempfile.gettempdir(), "po-target-rust-sdk")
+            )
 
         res = subprocess.run(
             [self.cargo, "test", "--manifest-path", str(manifest)],

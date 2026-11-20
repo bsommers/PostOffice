@@ -131,7 +131,7 @@ let outcome = engine.route("mqtt_in", "sensors/temp", b"{\"temp\":21.5}", "{}", 
 
 Test:
 ```bash
-CARGO_TARGET_DIR=/tmp/po-target-rust-sdk cargo test --manifest-path sdks/rust/Cargo.toml
+CARGO_TARGET_DIR=/datanapps/cargo-target/po-target-rust-sdk cargo test --manifest-path sdks/rust/Cargo.toml
 ```
 
 ---

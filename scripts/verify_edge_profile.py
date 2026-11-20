@@ -30,7 +30,12 @@ from typing import Any, Dict, List, Optional, Tuple
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CRATE_DIR = REPO_ROOT / "native" / "libpostoffice"
 DEFAULT_REPORT_PATH = REPO_ROOT / "docs" / "benchmarks" / "edge_profile_report.json"
-EDGE_TARGET_DIR = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/po-target-edge"))
+_DEFAULT_EDGE_TARGET = (
+    "/datanapps/cargo-target/po-target-edge"
+    if os.path.isdir("/datanapps")
+    else os.path.join(tempfile.gettempdir(), "po-target-edge")
+)
+EDGE_TARGET_DIR = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", _DEFAULT_EDGE_TARGET))
 
 IDLE_RSS_LIMIT_BYTES = 64 * 1024 * 1024       # 64 MB
 LOADED_RSS_LIMIT_BYTES = 128 * 1024 * 1024    # 128 MB
