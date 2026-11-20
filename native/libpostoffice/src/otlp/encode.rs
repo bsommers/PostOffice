@@ -59,7 +59,7 @@ fn push_string_value(out: &mut String, s: &str) {
 /// Appends `[{"key":..,"value":{"stringValue":..}},..]` sorted by key.
 fn push_attributes(out: &mut String, pairs: &[(&str, &str)]) {
     let mut sorted: Vec<&(&str, &str)> = pairs.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    super::sort_stable_by(&mut sorted, |a, b| a.0 > b.0);
     out.push('[');
     for (i, (k, v)) in sorted.iter().enumerate() {
         if i > 0 {
@@ -379,7 +379,7 @@ pub fn encode_otlp_json(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    res.sort_by(|a, b| a.0.cmp(b.0));
+    super::sort_stable_by(&mut res, |a, b| a.0 > b.0);
 
     let mut out = String::new();
     out.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":");
