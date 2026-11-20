@@ -3,15 +3,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::codec::{dlq_fingerprint, CodecRegistry};
 use crate::firewall::{Action, Firewall, MessageContext, TokenBucket};
 use crate::governor::MemoryGovernor;
 use crate::json::{parse_json, scan_json, JsonValue};
+use crate::otlp::config::OtlpConfig;
+use crate::otlp::{ExporterHandle, OtlpOptions};
 use crate::signing::{escape_str_inner, extract_envelope, validate_action_json, HmacSigner};
 use crate::trie::TopicTrie;
 
@@ -284,6 +286,9 @@ impl DurationHistogram {
 }
 
 pub struct MetricsRegistry {
+    /// Wall-clock creation time (unix ns, 0 on clock error); the cumulative start time that
+    /// the OTLP exporter reports for every counter and histogram point.
+    pub created_unix_ns: u64,
     max_label_values: usize,
     guards: HashMap<String, LabelGuard>,
     pub routing_duration: BTreeMap<String, DurationHistogram>,
@@ -295,11 +300,18 @@ pub struct MetricsRegistry {
     pub ingress: BTreeMap<(String, String, String), u64>,
     pub sender_events: BTreeMap<(String, String), u64>,
     pub control_events: BTreeMap<String, u64>,
+    /// `postoffice_otel_dropped_total{signal="metrics"}`; `None` (family not rendered) until
+    /// the OTLP exporter has been started, and kept after it stops (matches Python).
+    pub otel_dropped: Option<Arc<AtomicU64>>,
 }
 
 impl MetricsRegistry {
     pub fn new(max_label_values: usize) -> Self {
         Self {
+            created_unix_ns: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+                .unwrap_or(0),
             max_label_values: max_label_values.max(1),
             guards: HashMap::new(),
             routing_duration: BTreeMap::new(),
@@ -311,7 +323,16 @@ impl MetricsRegistry {
             ingress: BTreeMap::new(),
             sender_events: BTreeMap::new(),
             control_events: BTreeMap::new(),
+            otel_dropped: None,
         }
+    }
+
+    /// Returns the shared dropped-batch counter, creating it on first use.
+    pub fn ensure_otel_dropped(&mut self) -> Arc<AtomicU64> {
+        Arc::clone(
+            self.otel_dropped
+                .get_or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
     }
 
     fn label(&mut self, dim: &str, val: &str) -> String {
@@ -505,6 +526,15 @@ impl MetricsRegistry {
                 "postoffice_control_events_total{{result=\"{}\"}} {}.0\n",
                 escape_str_inner(res),
                 count
+            ));
+        }
+
+        if let Some(dropped) = &self.otel_dropped {
+            out.push_str("# HELP postoffice_otel_dropped_total Telemetry export batches dropped before delivery, by signal\n");
+            out.push_str("# TYPE postoffice_otel_dropped_total counter\n");
+            out.push_str(&format!(
+                "postoffice_otel_dropped_total{{signal=\"metrics\"}} {}.0\n",
+                dropped.load(Ordering::Relaxed)
             ));
         }
 
@@ -1983,6 +2013,7 @@ pub struct Engine {
     pub state: Arc<Mutex<EngineState>>,
     server_stop: Arc<AtomicBool>,
     server_thread: Option<JoinHandle<()>>,
+    otlp: Option<ExporterHandle>,
 }
 
 impl Engine {
@@ -1991,7 +2022,51 @@ impl Engine {
             state: Arc::new(Mutex::new(EngineState::new(max_label_values))),
             server_stop: Arc::new(AtomicBool::new(false)),
             server_thread: None,
+            otlp: None,
         }
+    }
+
+    /// Starts the native OTLP exporter when `OTEL_*` configuration enables it (idempotent).
+    /// No configuration means nothing is spawned. Returns whether an exporter is running.
+    pub fn start_otlp_exporter(&mut self) -> bool {
+        if self.otlp_running() {
+            return true;
+        }
+        match OtlpConfig::from_env() {
+            Some(cfg) => self.start_otlp_exporter_with(cfg, OtlpOptions::default()),
+            None => false,
+        }
+    }
+
+    pub(crate) fn start_otlp_exporter_with(&mut self, cfg: OtlpConfig, opts: OtlpOptions) -> bool {
+        if self.otlp_running() {
+            return true;
+        }
+        self.otlp = None;
+        let dropped = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.metrics.ensure_otel_dropped()
+        };
+        match ExporterHandle::start(cfg, opts, Arc::clone(&self.state), dropped) {
+            Ok(handle) => {
+                self.otlp = Some(handle);
+                true
+            }
+            Err(e) => {
+                eprintln!("postoffice: {e}");
+                false
+            }
+        }
+    }
+
+    pub fn stop_otlp_exporter(&mut self) {
+        if let Some(handle) = self.otlp.take() {
+            handle.stop();
+        }
+    }
+
+    pub fn otlp_running(&self) -> bool {
+        self.otlp.as_ref().map_or(false, |h| h.is_running())
     }
 
     pub fn start_metrics_server(&mut self, addr: &str, port: u16) -> Result<u16, String> {
@@ -2062,10 +2137,13 @@ impl Engine {
             }
         });
         self.server_thread = Some(handle);
+        // A failure to start the exporter only logs; it never fails the metrics server.
+        self.start_otlp_exporter();
         Ok(bound_port)
     }
 
     pub fn stop_metrics_server(&mut self) {
+        self.stop_otlp_exporter();
         self.server_stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.server_thread.take() {
             let _ = handle.join();
