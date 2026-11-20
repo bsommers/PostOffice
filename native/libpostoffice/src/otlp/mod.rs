@@ -11,8 +11,7 @@ pub mod transport;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +46,18 @@ impl Default for OtlpOptions {
     }
 }
 
+/// Stable insertion sort for the short attribute lists (a handful of entries): same order as
+/// `sort_by` for equal keys, without instantiating the large std stable-sort machinery.
+pub(crate) fn sort_stable_by<T>(v: &mut [T], mut greater: impl FnMut(&T, &T) -> bool) {
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && greater(&v[j - 1], &v[j]) {
+            v.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
 fn unix_now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -54,9 +65,52 @@ fn unix_now_ns() -> u64 {
         .unwrap_or(0)
 }
 
+/// Shared stop flag with a timed wait (a Mutex + Condvar; smaller than an mpsc channel).
+struct StopFlag {
+    stopped: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StopFlag {
+    fn new() -> Arc<StopFlag> {
+        Arc::new(StopFlag {
+            stopped: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn signal(&self) {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits up to `wait` or until stop is signalled; returns true when stopped.
+    fn wait_stopped(&self, wait: Duration) -> bool {
+        let guard = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, wait, |stopped| !*stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+/// Owned by the handle; dropping it (explicit stop or handle drop) wakes the worker at once.
+struct StopToken(Arc<StopFlag>);
+
+impl Drop for StopToken {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
 /// Handle to the running exporter thread.
 pub struct ExporterHandle {
-    stop_tx: Option<Sender<()>>,
+    stop_tx: Option<StopToken>,
     join: Option<JoinHandle<()>>,
     depth: Arc<AtomicUsize>,
     stop_join_timeout: Duration,
@@ -74,12 +128,13 @@ impl ExporterHandle {
     }
 
     fn spawn_worker(mut worker: Worker) -> Result<ExporterHandle, String> {
-        let (tx, rx) = mpsc::channel::<()>();
+        let flag = StopFlag::new();
+        let tx = StopToken(Arc::clone(&flag));
         let depth = Arc::clone(&worker.depth);
         let stop_join_timeout = worker.opts.stop_join_timeout;
         let join = thread::Builder::new()
             .name(THREAD_NAME.to_string())
-            .spawn(move || worker.run(rx))
+            .spawn(move || worker.run(&flag))
             .map_err(|e| format!("failed to spawn OTLP exporter thread: {e}"))?;
         Ok(ExporterHandle {
             stop_tx: Some(tx),
@@ -172,10 +227,10 @@ impl Worker {
         }
     }
 
-    fn run(&mut self, rx: mpsc::Receiver<()>) {
+    fn run(&mut self, rx: &StopFlag) {
         loop {
             // A panic inside one iteration must never kill the exporter or reach the host.
-            match catch_unwind(AssertUnwindSafe(|| self.step(&rx))) {
+            match catch_unwind(AssertUnwindSafe(|| self.step(rx))) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
@@ -197,9 +252,8 @@ impl Worker {
                 .saturating_duration_since(now)
                 .clamp(Duration::from_millis(1), Duration::from_millis(250));
             // A dropped sender (stop) wakes the wait at once, including a long backoff.
-            match rx.recv_timeout(wait) {
-                Err(RecvTimeoutError::Disconnected) => break,
-                Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            if rx.wait_stopped(wait) {
+                break;
             }
         }
     }
@@ -209,7 +263,7 @@ impl Worker {
     }
 
     /// One loop iteration: tick when due, then send while due. Returns false to stop.
-    fn step(&mut self, rx: &mpsc::Receiver<()>) -> bool {
+    fn step(&mut self, rx: &StopFlag) -> bool {
         let now = Instant::now();
         if now >= self.next_tick {
             self.tick(now);
@@ -245,7 +299,7 @@ impl Worker {
     }
 
     /// Sends the head batch while one is due. Returns false when stop was requested.
-    fn send_due(&mut self, rx: &mpsc::Receiver<()>) -> bool {
+    fn send_due(&mut self, rx: &StopFlag) -> bool {
         loop {
             if self.queue.is_empty() || Instant::now() < self.next_send {
                 return true;
@@ -313,7 +367,7 @@ impl Worker {
             if Instant::now() >= self.next_tick {
                 return true;
             }
-            if let Err(mpsc::TryRecvError::Disconnected) = rx.try_recv() {
+            if rx.is_stopped() {
                 return false;
             }
         }

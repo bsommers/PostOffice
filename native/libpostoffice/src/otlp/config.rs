@@ -461,7 +461,7 @@ impl OtlpConfig {
                 "OTEL_EXPORTER_OTLP_PROTOCOL",
             ],
         )
-        .map(|p| p.to_lowercase())
+        .map(|p| p.to_ascii_lowercase())
         .unwrap_or_default();
         if protocol == "grpc" {
             warnings.push(
@@ -513,7 +513,7 @@ impl OtlpConfig {
             DEFAULT_SERVICE_NAME,
         );
         set_attribute_default(&mut resource_attributes, "telemetry.sdk.language", SDK_LANGUAGE);
-        resource_attributes.sort_by(|a, b| a.0.cmp(&b.0));
+        super::sort_stable_by(&mut resource_attributes, |a, b| a.0 > b.0);
 
         ConfigOutcome {
             config: Some(OtlpConfig {
