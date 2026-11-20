@@ -1347,6 +1347,34 @@ pub unsafe extern "C" fn po_engine_stop_metrics_server(engine: *mut PoEngineHand
     .unwrap_or(PoStatus::ErrInternal)
 }
 
+/// Starts the native OTLP metrics exporter from the `OTEL_*` environment.
+/// Takes no configuration; idempotent; a no-op when no endpoint is configured.
+#[no_mangle]
+pub unsafe extern "C" fn po_engine_start_otlp_export(engine: *mut PoEngineHandle) -> PoStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return PoStatus::ErrInvalidArgument;
+        }
+        // No configuration is a normal no-op, so the result is intentionally ignored.
+        let _ = (*engine).0.start_otlp_exporter();
+        PoStatus::Ok
+    }))
+    .unwrap_or(PoStatus::ErrInternal)
+}
+
+/// Stops the native OTLP metrics exporter (idempotent, bounded).
+#[no_mangle]
+pub unsafe extern "C" fn po_engine_stop_otlp_export(engine: *mut PoEngineHandle) -> PoStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return PoStatus::ErrInvalidArgument;
+        }
+        (*engine).0.stop_otlp_exporter();
+        PoStatus::Ok
+    }))
+    .unwrap_or(PoStatus::ErrInternal)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn po_engine_sync_redis(
     engine: *mut PoEngineHandle,
