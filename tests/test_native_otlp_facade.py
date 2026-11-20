@@ -232,6 +232,7 @@ class FacadeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self._env(), clear=True):
             po = self._make(metrics_port=0)
             po.start()
+            po.route_native("src", "in/a", b"hello", now_sec=10.0)
             with self.assertRaises(RuntimeError):
                 po.set_metrics_port(holder.getsockname()[1])
             self.collector.clear()
@@ -243,6 +244,7 @@ class FacadeTests(unittest.TestCase):
             po = self._make()
             po.start()
             po.start()
+            po.route_native("src", "in/a", b"hello", now_sec=10.0)
             self.assertTrue(wait_until(lambda: self._delta() == 1))
             time.sleep(0.1)
             self.assertEqual(self._delta(), 1)

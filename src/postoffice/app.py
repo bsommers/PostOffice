@@ -129,7 +129,10 @@ class PostOffice:
         return self._native_metrics_port
 
     def set_metrics_port(self, port: Optional[int], addr: Optional[str] = None) -> None:
-        """Sets the HTTP port for Prometheus metrics; ``addr`` (default loopback) must be widened explicitly."""
+        """Sets the HTTP port for Prometheus metrics; ``addr`` (default loopback) must be widened explicitly.
+
+        Under the native engine, moving the port restarts the native exporter and discards buffered batches.
+        """
         prev_port, prev_addr = self.metrics_port, self.metrics_addr
         prev_bound = self._native_metrics_port
         self.metrics_port = port
@@ -140,6 +143,7 @@ class PostOffice:
         # Native server is running: move = restart on the new port/addr (D-03).
         self._stop_native_metrics()
         if port is None:
+            self._start_otel()  # the server stop also ended the native exporter (D-01)
             return
         try:
             self._start_native_metrics()
@@ -155,7 +159,9 @@ class PostOffice:
                     logger.error(
                         f"Failed to restore native metrics server on {prev_addr}:{prev_bound}: {restore_exc}"
                     )
+            self._start_otel()  # idempotent; covers a failed restore (D-01)
             raise
+        self._start_otel()  # idempotent; the restarted server normally already runs it
 
     def reload_broker_security(
         self,
@@ -318,6 +324,12 @@ class PostOffice:
         """Starts the opt-in OTLP metrics exporter (OTEL_* env); never raises."""
         if self.native_engine is not None:
             logger.debug("OTLP export is owned by the native engine; Python exporter not started")
+            if self._native_metrics_port is None:
+                # No native metrics server (which would start the exporter itself): ask the ABI.
+                try:
+                    self.native_engine.start_otlp_export()
+                except Exception as exc:
+                    logger.warning("Native OTLP metrics export failed to start (%s)", type(exc).__name__)
             return
         if self._otel_exporter is not None and self._otel_exporter.is_running:
             return
@@ -334,6 +346,12 @@ class PostOffice:
 
     def _stop_otel(self) -> None:
         """Stops the OTLP metrics exporter if one is running (idempotent)."""
+        if self.native_engine is not None:
+            try:
+                self.native_engine.stop_otlp_export()
+            except Exception as exc:
+                logger.warning("Native OTLP metrics export failed to stop cleanly (%s)", type(exc).__name__)
+            return
         exporter, self._otel_exporter = self._otel_exporter, None
         if exporter is None:
             return
