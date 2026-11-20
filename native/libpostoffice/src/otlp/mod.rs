@@ -20,7 +20,7 @@ use crate::engine::EngineState;
 
 use config::OtlpConfig;
 use encode::{encode_otlp_json, MetricsSnapshot};
-use transport::{http_post, BoundedQueue, SendOutcome};
+use transport::{compute_backoff, http_post, sanitize, BoundedQueue, JitterRng, SendOutcome};
 
 /// Worker thread name; 15 bytes so Linux keeps it whole in `/proc/self/task/*/comm`.
 pub const THREAD_NAME: &str = "po-otlp-metrics";
@@ -69,35 +69,14 @@ impl ExporterHandle {
         state: Arc<Mutex<EngineState>>,
         dropped: Arc<AtomicU64>,
     ) -> Result<ExporterHandle, String> {
-        Self::spawn(cfg, opts, state, dropped, 0)
+        let worker = Worker::new(cfg, opts, state, dropped);
+        Self::spawn_worker(worker)
     }
 
-    fn spawn(
-        cfg: OtlpConfig,
-        opts: OtlpOptions,
-        state: Arc<Mutex<EngineState>>,
-        dropped: Arc<AtomicU64>,
-        inject_panics: usize,
-    ) -> Result<ExporterHandle, String> {
-        #[cfg(not(test))]
-        let _ = inject_panics;
+    fn spawn_worker(mut worker: Worker) -> Result<ExporterHandle, String> {
         let (tx, rx) = mpsc::channel::<()>();
-        let depth = Arc::new(AtomicUsize::new(0));
-        let stop_join_timeout = opts.stop_join_timeout;
-        let mut worker = Worker {
-            queue: BoundedQueue::new(opts.queue_maxlen, opts.queue_max_bytes),
-            cfg,
-            opts,
-            state,
-            dropped,
-            depth: Arc::clone(&depth),
-            failures: 0,
-            next_tick: Instant::now(),
-            next_send: Instant::now(),
-            panic_logged: false,
-            #[cfg(test)]
-            inject_panics,
-        };
+        let depth = Arc::clone(&worker.depth);
+        let stop_join_timeout = worker.opts.stop_join_timeout;
         let join = thread::Builder::new()
             .name(THREAD_NAME.to_string())
             .spawn(move || worker.run(rx))
@@ -141,24 +120,73 @@ struct Worker {
     dropped: Arc<AtomicU64>,
     depth: Arc<AtomicUsize>,
     queue: BoundedQueue,
+    rng: JitterRng,
+    /// Consecutive failed attempts (0 when the collector last answered).
     failures: u32,
+    /// A non-retryable response was already logged in the current streak.
+    drop_logged: bool,
     next_tick: Instant,
     next_send: Instant,
     panic_logged: bool,
     #[cfg(test)]
     inject_panics: usize,
+    #[cfg(test)]
+    log_sink: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Worker {
+    fn new(
+        cfg: OtlpConfig,
+        opts: OtlpOptions,
+        state: Arc<Mutex<EngineState>>,
+        dropped: Arc<AtomicU64>,
+    ) -> Worker {
+        Worker {
+            queue: BoundedQueue::new(opts.queue_maxlen, opts.queue_max_bytes),
+            cfg,
+            opts,
+            state,
+            dropped,
+            depth: Arc::new(AtomicUsize::new(0)),
+            rng: JitterRng::new(),
+            failures: 0,
+            drop_logged: false,
+            next_tick: Instant::now(),
+            next_send: Instant::now(),
+            panic_logged: false,
+            #[cfg(test)]
+            inject_panics: 0,
+            #[cfg(test)]
+            log_sink: None,
+        }
+    }
+
+    /// One log line on stderr. Callers pass only fixed text, status numbers, io error kinds
+    /// and the redacted endpoint display; `sanitize` bounds whatever is left.
+    fn log(&self, msg: &str) {
+        let line = format!("postoffice: {}", sanitize(msg, 200));
+        eprintln!("{line}");
+        #[cfg(test)]
+        if let Some(sink) = &self.log_sink {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        }
+    }
+
     fn run(&mut self, rx: mpsc::Receiver<()>) {
         loop {
             // A panic inside one iteration must never kill the exporter or reach the host.
-            if catch_unwind(AssertUnwindSafe(|| self.step())).is_err() {
-                if !self.panic_logged {
-                    self.panic_logged = true;
-                    eprintln!("postoffice: OTLP metrics exporter iteration panicked; continuing");
+            match catch_unwind(AssertUnwindSafe(|| self.step(&rx))) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    if !self.panic_logged {
+                        self.panic_logged = true;
+                        eprintln!(
+                            "postoffice: OTLP metrics exporter iteration panicked; continuing"
+                        );
+                    }
+                    self.next_send = Instant::now() + self.opts.backoff_initial;
                 }
-                self.next_send = Instant::now() + self.opts.backoff_initial;
             }
             let now = Instant::now();
             let mut deadline = self.next_tick;
@@ -168,6 +196,7 @@ impl Worker {
             let wait = deadline
                 .saturating_duration_since(now)
                 .clamp(Duration::from_millis(1), Duration::from_millis(250));
+            // A dropped sender (stop) wakes the wait at once, including a long backoff.
             match rx.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => break,
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -179,36 +208,48 @@ impl Worker {
         self.depth.store(self.queue.len(), Ordering::Relaxed);
     }
 
-    fn step(&mut self) {
+    /// One loop iteration: tick when due, then send while due. Returns false to stop.
+    fn step(&mut self, rx: &mpsc::Receiver<()>) -> bool {
         let now = Instant::now();
         if now >= self.next_tick {
-            self.next_tick = now + Duration::from_millis(self.cfg.interval_ms);
-            // Short, poison-tolerant lock: clone only, encode after the guard is released.
-            let snap = {
-                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                MetricsSnapshot::capture(&guard.metrics)
-            };
-            #[cfg(test)]
-            if self.inject_panics > 0 {
-                self.inject_panics -= 1;
-                panic!("injected tick panic");
-            }
-            let dropped_now = self.dropped.load(Ordering::Relaxed);
-            if let Some(payload) = encode_otlp_json(
-                &snap,
-                &self.cfg.resource_attributes,
-                unix_now_ns(),
-                Some(dropped_now),
-            ) {
-                let evicted = self.queue.offer(payload);
-                if evicted > 0 {
-                    self.dropped.fetch_add(evicted, Ordering::Relaxed);
-                }
-                self.publish_depth();
-            }
+            self.tick(now);
         }
+        self.send_due(rx)
+    }
 
-        if !self.queue.is_empty() && now >= self.next_send {
+    fn tick(&mut self, now: Instant) {
+        self.next_tick = now + Duration::from_millis(self.cfg.interval_ms);
+        // Short, poison-tolerant lock: clone only, encode after the guard is released.
+        let snap = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            MetricsSnapshot::capture(&guard.metrics)
+        };
+        #[cfg(test)]
+        if self.inject_panics > 0 {
+            self.inject_panics -= 1;
+            panic!("injected tick panic");
+        }
+        let dropped_now = self.dropped.load(Ordering::Relaxed);
+        if let Some(payload) = encode_otlp_json(
+            &snap,
+            &self.cfg.resource_attributes,
+            unix_now_ns(),
+            Some(dropped_now),
+        ) {
+            let evicted = self.queue.offer(payload);
+            if evicted > 0 {
+                self.dropped.fetch_add(evicted, Ordering::Relaxed);
+            }
+            self.publish_depth();
+        }
+    }
+
+    /// Sends the head batch while one is due. Returns false when stop was requested.
+    fn send_due(&mut self, rx: &mpsc::Receiver<()>) -> bool {
+        loop {
+            if self.queue.is_empty() || Instant::now() < self.next_send {
+                return true;
+            }
             let outcome = match self.queue.front() {
                 Some(batch) => http_post(
                     &self.cfg.endpoint,
@@ -216,26 +257,65 @@ impl Worker {
                     batch,
                     Duration::from_millis(self.cfg.timeout_ms),
                 ),
-                None => return,
+                None => return true,
             };
             let after = Instant::now();
             match outcome {
                 SendOutcome::Ok => {
                     self.queue.pop_front();
+                    if self.failures > 0 {
+                        self.log(&format!(
+                            "OTLP metrics export to {} recovered",
+                            self.cfg.endpoint.display
+                        ));
+                    }
                     self.failures = 0;
+                    self.drop_logged = false;
                     self.next_send = after;
                 }
-                SendOutcome::Retry { .. } => {
+                SendOutcome::Retry { retry_after, detail } => {
                     self.failures = self.failures.saturating_add(1);
-                    self.next_send = after + self.opts.backoff_initial;
+                    if self.failures == 1 {
+                        self.log(&format!(
+                            "OTLP metrics export to {} failed ({}); retrying with backoff",
+                            self.cfg.endpoint.display, detail
+                        ));
+                    }
+                    let rng = &mut self.rng;
+                    let delay = compute_backoff(
+                        self.failures,
+                        self.opts.backoff_initial,
+                        self.opts.backoff_max,
+                        &mut || rng.next_f64(),
+                        retry_after,
+                    );
+                    self.next_send = after + delay;
+                    self.publish_depth();
+                    return true;
                 }
-                SendOutcome::Drop { .. } => {
+                SendOutcome::Drop { detail } => {
                     self.queue.pop_front();
                     self.dropped.fetch_add(1, Ordering::Relaxed);
+                    // The collector answered, so it is reachable: restart the failure streak.
+                    self.failures = 0;
+                    if !self.drop_logged {
+                        self.drop_logged = true;
+                        self.log(&format!(
+                            "OTLP metrics batch dropped by {} ({})",
+                            self.cfg.endpoint.display, detail
+                        ));
+                    }
                     self.next_send = after;
                 }
             }
             self.publish_depth();
+            // Keep ticking while draining a backlog, and notice stop between sends.
+            if Instant::now() >= self.next_tick {
+                return true;
+            }
+            if let Err(mpsc::TryRecvError::Disconnected) = rx.try_recv() {
+                return false;
+            }
         }
     }
 }
@@ -343,6 +423,210 @@ pub(crate) mod test_support {
         }
     }
 
+    /// One scripted collector behavior; the step for connection N is `steps[min(N, last)]`.
+    #[derive(Clone, Debug)]
+    pub enum Step {
+        /// Read the request, then answer with `status`, extra headers and a body.
+        Respond {
+            status: u16,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+        },
+        /// Read the request, write raw bytes, close.
+        Raw(Vec<u8>),
+        /// Read the request, never answer (held until the collector stops).
+        Hang,
+        /// Close immediately without reading the request (kernel resets the peer).
+        Reset,
+        /// Read the request, then write one byte every 20 ms forever.
+        Trickle(Vec<u8>),
+    }
+
+    /// One request seen by a [`ScriptedCollector`].
+    #[derive(Clone, Debug)]
+    pub struct SeenRequest {
+        pub head: Vec<u8>,
+        pub body: Vec<u8>,
+        pub at: std::time::Instant,
+    }
+
+    impl SeenRequest {
+        pub fn head_text(&self) -> String {
+            String::from_utf8_lossy(&self.head).into_owned()
+        }
+    }
+
+    pub fn respond(status: u16) -> Step {
+        Step::Respond {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn respond_with(status: u16, headers: &[(&str, &str)]) -> Step {
+        Step::Respond {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Scripted std collector on `127.0.0.1:0`: records every request (head, body, arrival
+    /// time) and plays back an ordered list of [`Step`]s; the last step repeats.
+    pub struct ScriptedCollector {
+        pub addr: SocketAddr,
+        seen: Arc<Mutex<Vec<SeenRequest>>>,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    fn read_request(
+        stream: &mut std::net::TcpStream,
+        stop: &AtomicBool,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = buf[..pos].to_vec();
+                let lower = String::from_utf8_lossy(&head).to_lowercase();
+                let len = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return Some((head, buf[pos + 4..pos + 4 + len].to_vec()));
+                }
+            }
+            if stop.load(Ordering::Relaxed) || started.elapsed() > Duration::from_secs(5) {
+                return None;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    impl ScriptedCollector {
+        pub fn start(steps: Vec<Step>) -> ScriptedCollector {
+            assert!(!steps.is_empty());
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted collector");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let seen: Arc<Mutex<Vec<SeenRequest>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sn, st) = (Arc::clone(&seen), Arc::clone(&stop));
+            let join = thread::spawn(move || {
+                let mut n = 0usize;
+                while !st.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let step = steps[n.min(steps.len() - 1)].clone();
+                            n += 1;
+                            let (sn, st) = (Arc::clone(&sn), Arc::clone(&st));
+                            thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                if let Step::Reset = step {
+                                    thread::sleep(Duration::from_millis(30));
+                                    return; // unread request data makes the kernel send RST
+                                }
+                                let Some((head, body)) = read_request(&mut stream, &st) else {
+                                    return;
+                                };
+                                sn.lock().unwrap_or_else(|e| e.into_inner()).push(SeenRequest {
+                                    head,
+                                    body,
+                                    at: std::time::Instant::now(),
+                                });
+                                match step {
+                                    Step::Respond { status, headers, body } => {
+                                        let mut out = format!("HTTP/1.1 {status} X\r\n");
+                                        for (k, v) in &headers {
+                                            out.push_str(&format!("{k}: {v}\r\n"));
+                                        }
+                                        out.push_str(&format!(
+                                            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                            body.len()
+                                        ));
+                                        let mut bytes = out.into_bytes();
+                                        bytes.extend_from_slice(&body);
+                                        let _ = stream.write_all(&bytes);
+                                    }
+                                    Step::Raw(bytes) => {
+                                        let _ = stream.write_all(&bytes);
+                                    }
+                                    Step::Hang => {
+                                        while !st.load(Ordering::Relaxed) {
+                                            thread::sleep(Duration::from_millis(10));
+                                        }
+                                    }
+                                    Step::Trickle(bytes) => {
+                                        let mut i = 0usize;
+                                        while !st.load(Ordering::Relaxed) {
+                                            let b = bytes[i % bytes.len().max(1)];
+                                            if stream.write_all(&[b]).is_err() {
+                                                break;
+                                            }
+                                            i += 1;
+                                            thread::sleep(Duration::from_millis(20));
+                                        }
+                                    }
+                                    Step::Reset => {}
+                                }
+                            });
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            });
+            ScriptedCollector {
+                addr,
+                seen,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        pub fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        pub fn port(&self) -> u16 {
+            self.addr.port()
+        }
+
+        pub fn requests(&self) -> Vec<SeenRequest> {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        pub fn count(&self) -> usize {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    impl Drop for ScriptedCollector {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
     /// Polls `pred` every 5 ms for up to `timeout`.
     pub fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + timeout;
@@ -366,7 +650,22 @@ impl ExporterHandle {
         dropped: Arc<AtomicU64>,
         inject_panics: usize,
     ) -> Result<ExporterHandle, String> {
-        Self::spawn(cfg, opts, state, dropped, inject_panics)
+        let mut worker = Worker::new(cfg, opts, state, dropped);
+        worker.inject_panics = inject_panics;
+        Self::spawn_worker(worker)
+    }
+
+    /// Test seam: every log line is also pushed into `sink`.
+    pub(crate) fn start_with_log_sink(
+        cfg: OtlpConfig,
+        opts: OtlpOptions,
+        state: Arc<Mutex<EngineState>>,
+        dropped: Arc<AtomicU64>,
+        sink: Arc<Mutex<Vec<String>>>,
+    ) -> Result<ExporterHandle, String> {
+        let mut worker = Worker::new(cfg, opts, state, dropped);
+        worker.log_sink = Some(sink);
+        Self::spawn_worker(worker)
     }
 }
 
@@ -496,5 +795,229 @@ mod tests {
         engine.stop_otlp_exporter();
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(silent);
+    }
+
+    mod pipeline {
+        use super::super::test_support::{
+            respond, respond_with, wait_until, ScriptedCollector, Step,
+        };
+        use super::*;
+
+        type Sink = Arc<Mutex<Vec<String>>>;
+
+        struct Rig {
+            handle: ExporterHandle,
+            dropped: Arc<AtomicU64>,
+            logs: Sink,
+            _engine: Engine,
+        }
+
+        fn start(cfg: OtlpConfig, opts: OtlpOptions) -> Rig {
+            let engine = Engine::new(100);
+            record_one(&engine.state);
+            let dropped = Arc::new(AtomicU64::new(0));
+            let logs: Sink = Arc::new(Mutex::new(Vec::new()));
+            let handle = ExporterHandle::start_with_log_sink(
+                cfg,
+                opts,
+                Arc::clone(&engine.state),
+                Arc::clone(&dropped),
+                Arc::clone(&logs),
+            )
+            .expect("start");
+            Rig {
+                handle,
+                dropped,
+                logs,
+                _engine: engine,
+            }
+        }
+
+        fn log_lines(rig: &Rig) -> Vec<String> {
+            rig.logs.lock().unwrap().clone()
+        }
+
+        fn closed_port_url() -> String {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        }
+
+        #[test]
+        fn delivers_each_tick_and_drains_the_queue() {
+            let c = ScriptedCollector::start(vec![respond(200)]);
+            let rig = start(cfg_for(&c.url(), 10), fast_opts());
+            assert!(wait_until(WAIT, || c.count() >= 3));
+            assert!(wait_until(WAIT, || rig.handle.queue_depth() <= 1));
+            assert_eq!(rig.dropped.load(Ordering::Relaxed), 0);
+            assert!(log_lines(&rig).is_empty());
+            rig.handle.stop();
+        }
+
+        #[test]
+        fn outage_keeps_the_queue_bounded_counts_drops_and_keeps_ticking() {
+            let url = closed_port_url();
+            let opts = OtlpOptions {
+                queue_maxlen: 3,
+                ..fast_opts()
+            };
+            let rig = start(cfg_for(&url, 1), opts);
+            let started = Instant::now();
+            let mut max_depth = 0;
+            while started.elapsed() < Duration::from_millis(800) {
+                max_depth = max_depth.max(rig.handle.queue_depth());
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(max_depth <= 3, "depth {max_depth}");
+            // Nothing ever leaves the queue, so every drop is an eviction by a later tick;
+            // far more evictions than backoff-spaced attempts proves ticks continued.
+            let dropped = rig.dropped.load(Ordering::Relaxed);
+            assert!(dropped >= 50, "dropped {dropped}");
+            assert!(rig.handle.is_running());
+            // Exactly one warning, however many attempts failed.
+            assert_eq!(log_lines(&rig).len(), 1, "{:?}", log_lines(&rig));
+            rig.handle.stop();
+        }
+
+        #[test]
+        fn recovers_after_503s_replays_oldest_first_and_logs_once() {
+            let c = ScriptedCollector::start(vec![respond(503), respond(503), respond(200)]);
+            // One tick only (long interval) so the replayed batch is the same one each time.
+            let rig = start(cfg_for(&c.url(), 60_000), fast_opts());
+            assert!(wait_until(WAIT, || c.count() >= 3));
+            assert!(wait_until(WAIT, || rig.handle.queue_depth() == 0));
+            let reqs = c.requests();
+            assert_eq!(reqs[0].body, reqs[1].body);
+            assert_eq!(reqs[1].body, reqs[2].body);
+            assert_eq!(rig.dropped.load(Ordering::Relaxed), 0);
+            let logs = log_lines(&rig);
+            assert_eq!(logs.len(), 2, "{logs:?}");
+            assert!(logs[0].contains("failed"), "{logs:?}");
+            assert!(logs[1].contains("recovered"), "{logs:?}");
+            rig.handle.stop();
+        }
+
+        #[test]
+        fn non_retryable_statuses_drop_once_and_the_next_batch_follows_immediately() {
+            for code in [400u16, 500, 301] {
+                let c = ScriptedCollector::start(vec![respond(code), respond(200)]);
+                let rig = start(cfg_for(&c.url(), 30), fast_opts());
+                assert!(wait_until(WAIT, || c.count() >= 2), "{code}");
+                assert!(wait_until(WAIT, || rig.handle.queue_depth() <= 1), "{code}");
+                assert_eq!(rig.dropped.load(Ordering::Relaxed), 1, "{code}");
+                assert_ne!(c.requests()[0].body, c.requests()[1].body, "{code}");
+                rig.handle.stop();
+            }
+        }
+
+        #[test]
+        fn retryable_statuses_are_retried_not_dropped() {
+            for code in [429u16, 502, 504] {
+                let c = ScriptedCollector::start(vec![respond(code), respond(200)]);
+                let rig = start(cfg_for(&c.url(), 60_000), fast_opts());
+                assert!(wait_until(WAIT, || c.count() >= 2), "{code}");
+                assert!(wait_until(WAIT, || rig.handle.queue_depth() == 0), "{code}");
+                assert_eq!(rig.dropped.load(Ordering::Relaxed), 0, "{code}");
+                assert_eq!(c.requests()[0].body, c.requests()[1].body, "{code}");
+                rig.handle.stop();
+            }
+        }
+
+        #[test]
+        fn retry_after_is_honored_and_clamped_to_backoff_max() {
+            let c = ScriptedCollector::start(vec![
+                respond_with(503, &[("Retry-After", "5")]),
+                respond(200),
+            ]);
+            let opts = OtlpOptions {
+                backoff_initial: Duration::from_millis(10),
+                backoff_max: Duration::from_millis(150),
+                ..fast_opts()
+            };
+            let rig = start(cfg_for(&c.url(), 60_000), opts);
+            assert!(wait_until(WAIT, || c.count() >= 2));
+            let reqs = c.requests();
+            let gap = reqs[1].at.duration_since(reqs[0].at);
+            assert!(gap >= Duration::from_millis(140), "{gap:?}");
+            assert!(gap <= Duration::from_millis(600), "{gap:?}");
+            rig.handle.stop();
+        }
+
+        #[test]
+        fn hung_collector_ends_each_attempt_at_the_timeout_and_stop_is_bounded() {
+            let c = ScriptedCollector::start(vec![Step::Hang]);
+            let mut cfg = cfg_for(&c.url(), 60_000);
+            cfg.timeout_ms = 200;
+            let opts = OtlpOptions {
+                stop_join_timeout: Duration::from_secs(1),
+                ..fast_opts()
+            };
+            let rig = start(cfg, opts);
+            assert!(wait_until(WAIT, || c.count() >= 3));
+            let reqs = c.requests();
+            for pair in reqs.windows(2) {
+                let gap = pair[1].at.duration_since(pair[0].at);
+                assert!(gap >= Duration::from_millis(190), "{gap:?}");
+                assert!(gap <= Duration::from_millis(900), "{gap:?}");
+            }
+            assert!(rig.handle.is_running());
+            let started = Instant::now();
+            rig.handle.stop();
+            assert!(started.elapsed() < Duration::from_millis(700));
+        }
+
+        #[test]
+        fn stop_during_a_long_backoff_wait_is_prompt() {
+            let c = ScriptedCollector::start(vec![respond(503)]);
+            let opts = OtlpOptions {
+                backoff_initial: Duration::from_secs(30),
+                backoff_max: Duration::from_secs(60),
+                stop_join_timeout: Duration::from_secs(2),
+                ..fast_opts()
+            };
+            let rig = start(cfg_for(&c.url(), 60_000), opts);
+            assert!(wait_until(WAIT, || c.count() >= 1));
+            thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            rig.handle.stop();
+            assert!(started.elapsed() < Duration::from_millis(300));
+        }
+
+        #[test]
+        fn oversize_batch_is_dropped_and_counted_without_being_sent() {
+            let c = ScriptedCollector::start(vec![respond(200)]);
+            let opts = OtlpOptions {
+                queue_max_bytes: 10,
+                ..fast_opts()
+            };
+            let rig = start(cfg_for(&c.url(), 5), opts);
+            assert!(wait_until(WAIT, || rig.dropped.load(Ordering::Relaxed) >= 2));
+            assert_eq!(c.count(), 0);
+            assert_eq!(rig.handle.queue_depth(), 0);
+            rig.handle.stop();
+        }
+
+        #[test]
+        fn log_lines_never_carry_path_query_header_values_or_response_text() {
+            let c = ScriptedCollector::start(vec![
+                Step::Raw(b"HTTP/1.1 503 LEAK-REASON\r\nX-Leak: LEAK-HEADER\r\n\r\nLEAK-BODY".to_vec()),
+                Step::Raw(b"HTTP/1.1 400 LEAK-REASON\r\n\r\nLEAK-BODY".to_vec()),
+                respond(200),
+            ]);
+            let url = format!("{}/secret/path?token=abc123", c.url());
+            let mut cfg = cfg_for(&url, 60_000);
+            cfg.headers = vec![("authorization".to_string(), "hunter2".to_string())];
+            let rig = start(cfg, fast_opts());
+            assert!(wait_until(WAIT, || c.count() >= 2));
+            assert!(wait_until(WAIT, || rig.handle.queue_depth() == 0));
+            let logs = log_lines(&rig);
+            assert!(!logs.is_empty());
+            for line in &logs {
+                assert!(line.starts_with("postoffice: "), "{line}");
+                for bad in ["secret", "path", "token", "abc123", "hunter2", "LEAK"] {
+                    assert!(!line.contains(bad), "{bad} in {line}");
+                }
+            }
+            rig.handle.stop();
+        }
     }
 }
