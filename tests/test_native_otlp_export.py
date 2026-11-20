@@ -7,7 +7,6 @@ native/libpostoffice/Cargo.toml``).
 """
 
 import os
-import re
 import sys
 import time
 import unittest
@@ -15,38 +14,20 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 from fakes_otlp_collector import FakeOtlpCollector, wait_until  # noqa: E402
+from native_otlp_helpers import (  # noqa: E402
+    NINE_FAMILIES,
+    attrs,
+    env_with,
+    find_metric,
+    native_otlp_threads,
+    routed_engine,
+)
+
+from prometheus_client.parser import text_string_to_metric_families  # noqa: E402
 
 from postoffice.native import NativeEngine  # noqa: E402
 
-
-def env_with(**extra):
-    """Copy of os.environ minus every OTEL_* key, plus ``extra``."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
-    env.update(extra)
-    return env
-
-
-def find_metric(payload, name):
-    for rm in payload["resourceMetrics"]:
-        for sm in rm["scopeMetrics"]:
-            for m in sm["metrics"]:
-                if m["name"] == name:
-                    return m
-    return None
-
-
-def attrs(kvs):
-    return {kv["key"]: kv["value"]["stringValue"] for kv in kvs}
-
-
-def routed_engine(messages=1):
-    engine = NativeEngine()
-    engine.register_broker("src", "mqtt", {})
-    engine.register_broker("dst", "mqtt", {})
-    engine.add_route("src", "in/#", "dst", "out/x")
-    for _ in range(messages):
-        engine.route("src", "in/a", b"hello", now_sec=10.0)
-    return engine
+DROPPED_SAMPLE = 'postoffice_otel_dropped_total{signal="metrics"} 0.0'
 
 
 class TracerEndToEndTests(unittest.TestCase):
@@ -117,6 +98,108 @@ class TracerEndToEndTests(unittest.TestCase):
             engine.start_metrics_server("127.0.0.1", 0)
         time.sleep(0.4)
         self.assertEqual(self.collector.requests, [])
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.collector = FakeOtlpCollector().start()
+        self.addCleanup(self.collector.stop)
+        NativeEngine().metrics_text()  # load the library before patching env
+        self.base_threads = native_otlp_threads()
+
+    def _enabled_env(self, interval="50"):
+        return env_with(
+            OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url,
+            OTEL_METRIC_EXPORT_INTERVAL=interval,
+        )
+
+    def _threads(self):
+        return native_otlp_threads() - self.base_threads
+
+    def test_off_by_default_has_no_thread_no_request_and_nine_families(self):
+        with mock.patch.dict(os.environ, env_with(), clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+        time.sleep(0.3)
+        self.assertEqual(self._threads(), 0)
+        self.assertEqual(self.collector.requests, [])
+        text = engine.metrics_text()
+        self.assertNotIn("postoffice_otel_dropped", text)
+        families = {f.name for f in text_string_to_metric_families(text)}
+        self.assertEqual(families, NINE_FAMILIES)
+
+    def test_dropped_counter_is_lazy_and_persists_after_stop(self):
+        with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            self.assertNotIn("postoffice_otel_dropped", engine.metrics_text())
+            engine.start_metrics_server("127.0.0.1", 0)
+        text = engine.metrics_text()
+        self.assertIn(DROPPED_SAMPLE, text)
+        self.assertIn(
+            "# HELP postoffice_otel_dropped_total "
+            "Telemetry export batches dropped before delivery, by signal",
+            text,
+        )
+        self.assertIn("# TYPE postoffice_otel_dropped_total counter", text)
+        self.assertLess(
+            text.index("postoffice_control_events_total"),
+            text.index("postoffice_otel_dropped_total"),
+        )
+        engine.stop_metrics_server()
+        self.assertIn(DROPPED_SAMPLE, engine.metrics_text())
+
+    def test_start_twice_leaves_one_thread(self):
+        with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+            engine.start_metrics_server("127.0.0.1", 0)
+        self.assertTrue(wait_until(lambda: self._threads() == 1, timeout=3.0))
+        time.sleep(0.2)
+        self.assertEqual(self._threads(), 1)
+
+    def test_stop_twice_is_safe_and_leaves_no_thread(self):
+        with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+            self.assertTrue(wait_until(lambda: self._threads() == 1, timeout=3.0))
+        engine.stop_metrics_server()
+        engine.stop_metrics_server()
+        self.assertTrue(wait_until(lambda: self._threads() == 0, timeout=3.0))
+
+    def test_stop_then_start_exports_again(self):
+        with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+            self.assertTrue(self.collector.wait_for_requests(1, timeout=5.0))
+            engine.stop_metrics_server()
+            self.collector.clear()
+            engine.start_metrics_server("127.0.0.1", 0)
+            self.assertTrue(self.collector.wait_for_requests(1, timeout=5.0))
+
+    def test_stop_is_prompt_while_collector_holds_a_request(self):
+        self.collector.set_mode("slow")
+        self.collector.set_delay(10.0)
+        with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+            self.assertTrue(self.collector.wait_for_requests(1, timeout=5.0))
+        started = time.monotonic()
+        engine.stop_metrics_server()
+        self.assertLess(time.monotonic() - started, 3.5)
+
+    def test_dropping_the_engine_ends_the_thread(self):
+        with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
+            engine = routed_engine()
+            engine.start_metrics_server("127.0.0.1", 0)
+            self.assertTrue(wait_until(lambda: self._threads() == 1, timeout=3.0))
+        del engine
+        self.assertTrue(wait_until(lambda: self._threads() == 0, timeout=3.0))
 
 
 if __name__ == "__main__":
