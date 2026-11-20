@@ -1,0 +1,8 @@
+{
+  "profile": "edge",
+  "base_commit": "7bb482b",
+  "rustc": "rustc 1.89.0 (29483883e 2025-08-04)",
+  "recorded_at": "2026-11-20T18:10:02Z",
+  "worker_binary_stripped_bytes": 615064,
+  "libpostoffice_so_stripped_bytes": 938520
+}

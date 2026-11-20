@@ -41,6 +41,11 @@ IDLE_RSS_LIMIT_BYTES = 64 * 1024 * 1024       # 64 MB
 LOADED_RSS_LIMIT_BYTES = 128 * 1024 * 1024    # 128 MB
 THROUGHPUT_MIN_MSG_PER_SEC = 1000.0           # 1,000 msg/s
 
+# Stripped-binary size budget (PROJECT.md EDGE-01, Phase 11 D-03)
+EDGE_WORKER_STRIPPED_LIMIT_BYTES = 1024 * 1024  # stripped postoffice-worker < 1 MiB
+EDGE_SIZE_DELTA_LIMIT_BYTES = 128 * 1024        # per-artifact growth allowed over baseline
+DEFAULT_SIZE_BASELINE_PATH = REPO_ROOT / "docs" / "benchmarks" / "edge_size_baseline.json"
+
 
 # ------------------------------------------------------------------------------
 # Ephemeral Redis RESP2 Server for Worker Sync
@@ -252,6 +257,116 @@ def measure_file_sizes(path: pathlib.Path) -> Dict[str, Any]:
         "stripped_bytes": stripped_bytes,
         "stripped_kb": stripped_kb,
     }
+
+
+# ------------------------------------------------------------------------------
+# Stripped-binary Size Gate (baseline + budget)
+# ------------------------------------------------------------------------------
+
+_BASELINE_SIZE_KEYS = ("worker_binary_stripped_bytes", "libpostoffice_so_stripped_bytes")
+
+
+def load_size_baseline(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """Loads the recorded stripped-size baseline.
+
+    Returns None when the file is absent. Raises ValueError when it is not valid
+    JSON, not an object, or lacks a positive integer for either stripped size key.
+    """
+    path = pathlib.Path(path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"size baseline {path} is unreadable or not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"size baseline {path} must be a JSON object")
+    for key in _BASELINE_SIZE_KEYS:
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"size baseline {path} needs a positive integer for '{key}'")
+    return data
+
+
+def evaluate_size_gate(
+    worker_stripped_bytes: int,
+    lib_stripped_bytes: int,
+    baseline: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Pure size-budget check: absolute worker limit plus growth over the baseline."""
+    reasons: List[str] = []
+    worker_delta: Optional[int] = None
+    lib_delta: Optional[int] = None
+
+    if worker_stripped_bytes >= EDGE_WORKER_STRIPPED_LIMIT_BYTES:
+        reasons.append(
+            f"worker stripped {worker_stripped_bytes} B is not below the "
+            f"worker limit {EDGE_WORKER_STRIPPED_LIMIT_BYTES} B"
+        )
+
+    if baseline is None:
+        reasons.append(
+            "no size baseline recorded; run scripts/verify_edge_profile.py "
+            "--record-size-baseline CRATE_DIR to record one"
+        )
+    else:
+        worker_delta = worker_stripped_bytes - int(baseline["worker_binary_stripped_bytes"])
+        lib_delta = lib_stripped_bytes - int(baseline["libpostoffice_so_stripped_bytes"])
+        if worker_delta > EDGE_SIZE_DELTA_LIMIT_BYTES:
+            reasons.append(
+                f"worker grew {worker_delta} B over baseline "
+                f"(delta limit {EDGE_SIZE_DELTA_LIMIT_BYTES} B)"
+            )
+        if lib_delta > EDGE_SIZE_DELTA_LIMIT_BYTES:
+            reasons.append(
+                f"lib grew {lib_delta} B over baseline "
+                f"(delta limit {EDGE_SIZE_DELTA_LIMIT_BYTES} B)"
+            )
+
+    return {
+        "passed": not reasons,
+        "worker_stripped_bytes": worker_stripped_bytes,
+        "lib_stripped_bytes": lib_stripped_bytes,
+        "worker_limit_bytes": EDGE_WORKER_STRIPPED_LIMIT_BYTES,
+        "delta_limit_bytes": EDGE_SIZE_DELTA_LIMIT_BYTES,
+        "baseline_present": baseline is not None,
+        "worker_delta_bytes": worker_delta,
+        "lib_delta_bytes": lib_delta,
+        "reasons": reasons,
+    }
+
+
+def record_size_baseline(
+    crate_dir: pathlib.Path,
+    target_dir: pathlib.Path,
+    out_path: pathlib.Path,
+    base_commit: str,
+) -> Dict[str, Any]:
+    """Builds the edge profile, measures stripped sizes and writes the baseline JSON."""
+    worker_bin, lib_so = build_edge_profile(crate_dir, target_dir)
+    worker_sizes = measure_file_sizes(worker_bin)
+    lib_sizes = measure_file_sizes(lib_so)
+
+    try:
+        rustc_res = subprocess.run(
+            ["rustc", "-V"], capture_output=True, text=True, check=False
+        )
+        rustc_version = rustc_res.stdout.strip() if rustc_res.returncode == 0 else ""
+    except OSError:
+        rustc_version = ""
+
+    record: Dict[str, Any] = {
+        "profile": "edge",
+        "base_commit": base_commit,
+        "rustc": rustc_version or "unknown",
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "worker_binary_stripped_bytes": worker_sizes["stripped_bytes"],
+        "libpostoffice_so_stripped_bytes": lib_sizes["stripped_bytes"],
+    }
+    out_path = pathlib.Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return record
 
 
 # ------------------------------------------------------------------------------
@@ -518,6 +633,25 @@ def main() -> int:
     parser.add_argument("--output", type=pathlib.Path, default=DEFAULT_REPORT_PATH)
     parser.add_argument("--skip-build", action="store_true", help="Skip cargo build step")
     parser.add_argument("--count", type=int, default=2500, help="Loaded workload message count")
+    parser.add_argument(
+        "--record-size-baseline",
+        type=pathlib.Path,
+        default=None,
+        metavar="CRATE_DIR",
+        help="Build the edge profile from CRATE_DIR, record stripped sizes as the size baseline and exit",
+    )
+    parser.add_argument(
+        "--baseline-commit",
+        type=str,
+        default="unknown",
+        help="Commit SHA the recorded baseline was built from (with --record-size-baseline)",
+    )
+    parser.add_argument(
+        "--baseline-output",
+        type=pathlib.Path,
+        default=DEFAULT_SIZE_BASELINE_PATH,
+        help="Where --record-size-baseline writes the baseline JSON",
+    )
     parser.add_argument("--child-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--so-path", type=str, default="", help=argparse.SUPPRESS)
     parser.add_argument("--payload-size", type=int, default=1024, help=argparse.SUPPRESS)
@@ -526,6 +660,18 @@ def main() -> int:
 
     if args.child_worker:
         _run_loaded_worker_child(args.so_path, args.count, args.payload_size)
+        return 0
+
+    if args.record_size_baseline is not None:
+        record = record_size_baseline(
+            args.record_size_baseline,
+            EDGE_TARGET_DIR,
+            args.baseline_output,
+            args.baseline_commit,
+        )
+        print(f"Size baseline written to: {args.baseline_output}")
+        print(f"  worker (stripped):  {record['worker_binary_stripped_bytes']} B")
+        print(f"  libpostoffice.so (stripped): {record['libpostoffice_so_stripped_bytes']} B")
         return 0
 
     report = run_verification(output_path=args.output, skip_build=args.skip_build, count=args.count)
