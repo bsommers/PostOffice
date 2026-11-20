@@ -1,11 +1,13 @@
-//! Registry snapshot and OTLP/HTTP JSON encoding (counter path; plan 11-04 completes the rest).
+//! Registry snapshot and OTLP/HTTP JSON encoding.
 //!
 //! Mirrors `src/postoffice/otel/metrics_bridge.py` field for field: int64 values are decimal
 //! strings, enums are integers, attributes are sorted by key, the output is compact.
+//! `capture` only clones plain data (under the caller's lock); all formatting happens in
+//! `encode_otlp_json`, after the lock has been released (D-05).
 
 use std::collections::BTreeMap;
 
-use crate::engine::MetricsRegistry;
+use crate::engine::{DurationHistogram, MetricsRegistry};
 use crate::json::write_escaped_str;
 
 /// `AGGREGATION_TEMPORALITY_CUMULATIVE`.
@@ -17,14 +19,31 @@ const SCOPE_NAME: &str = "postoffice";
 #[derive(Clone, Debug, Default)]
 pub struct MetricsSnapshot {
     pub start_unix_ns: u64,
+    pub routing_duration: BTreeMap<String, DurationHistogram>,
+    pub inflight: BTreeMap<String, i64>,
     pub messages_routed: BTreeMap<(String, String, String), u64>,
+    pub routing_errors: BTreeMap<(String, String), u64>,
+    pub dlq_messages: BTreeMap<(String, String, String), u64>,
+    pub dlq_refused: BTreeMap<(String, String), u64>,
+    pub ingress: BTreeMap<(String, String, String), u64>,
+    pub sender_events: BTreeMap<(String, String), u64>,
+    pub control_events: BTreeMap<String, u64>,
 }
 
 impl MetricsSnapshot {
+    /// Plain clones only: no formatting, no allocation beyond the clones.
     pub fn capture(reg: &MetricsRegistry) -> MetricsSnapshot {
         MetricsSnapshot {
             start_unix_ns: reg.created_unix_ns,
+            routing_duration: reg.routing_duration.clone(),
+            inflight: reg.inflight.clone(),
             messages_routed: reg.messages_routed.clone(),
+            routing_errors: reg.routing_errors.clone(),
+            dlq_messages: reg.dlq_messages.clone(),
+            dlq_refused: reg.dlq_refused.clone(),
+            ingress: reg.ingress.clone(),
+            sender_events: reg.sender_events.clone(),
+            control_events: reg.control_events.clone(),
         }
     }
 }
@@ -32,7 +51,13 @@ impl MetricsSnapshot {
 /// One data point: attribute pairs plus a value.
 type Point<'a> = (Vec<(&'a str, &'a str)>, f64);
 
-fn write_attrs(out: &mut String, pairs: &[(&str, &str)]) {
+/// Appends a JSON string value (with surrounding quotes, escaped).
+fn push_string_value(out: &mut String, s: &str) {
+    write_escaped_str(out, s);
+}
+
+/// Appends `[{"key":..,"value":{"stringValue":..}},..]` sorted by key.
+fn push_attributes(out: &mut String, pairs: &[(&str, &str)]) {
     let mut sorted: Vec<&(&str, &str)> = pairs.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     out.push('[');
@@ -41,12 +66,29 @@ fn write_attrs(out: &mut String, pairs: &[(&str, &str)]) {
             out.push(',');
         }
         out.push_str("{\"key\":");
-        write_escaped_str(out, k);
+        push_string_value(out, k);
         out.push_str(",\"value\":{\"stringValue\":");
-        write_escaped_str(out, v);
+        push_string_value(out, v);
         out.push_str("}}");
     }
     out.push(']');
+}
+
+/// Appends a finite float as a JSON number (`{:?}` keeps a `.0`); returns false and appends
+/// nothing when the value is not finite.
+fn push_f64(out: &mut String, v: f64) -> bool {
+    if !v.is_finite() {
+        return false;
+    }
+    out.push_str(&format!("{v:?}"));
+    true
+}
+
+/// Appends an int64 as a quoted decimal string.
+fn push_u64_string(out: &mut String, v: u64) {
+    out.push('"');
+    out.push_str(&v.to_string());
+    out.push('"');
 }
 
 /// A cumulative monotonic Sum metric, or `None` when no point has a finite value.
@@ -57,7 +99,7 @@ fn sum_metric(name: &str, points: &[Point<'_>], start_ns: u64, now_ns: u64) -> O
     }
     let mut out = String::new();
     out.push_str("{\"name\":");
-    write_escaped_str(&mut out, name);
+    push_string_value(&mut out, name);
     out.push_str(",\"sum\":{\"aggregationTemporality\":");
     out.push_str(&CUMULATIVE.to_string());
     out.push_str(",\"isMonotonic\":true,\"dataPoints\":[");
@@ -66,10 +108,40 @@ fn sum_metric(name: &str, points: &[Point<'_>], start_ns: u64, now_ns: u64) -> O
             out.push(',');
         }
         out.push_str("{\"attributes\":");
-        write_attrs(&mut out, attrs);
-        out.push_str(&format!(
-            ",\"startTimeUnixNano\":\"{start_ns}\",\"timeUnixNano\":\"{now_ns}\",\"asDouble\":{value:?}}}"
-        ));
+        push_attributes(&mut out, attrs);
+        out.push_str(",\"startTimeUnixNano\":");
+        push_u64_string(&mut out, start_ns);
+        out.push_str(",\"timeUnixNano\":");
+        push_u64_string(&mut out, now_ns);
+        out.push_str(",\"asDouble\":");
+        push_f64(&mut out, *value);
+        out.push('}');
+    }
+    out.push_str("]}}");
+    Some(out)
+}
+
+/// A Gauge metric (points carry no start time), or `None` when no point has a finite value.
+fn gauge_metric(name: &str, points: &[Point<'_>], now_ns: u64) -> Option<String> {
+    let finite: Vec<&Point<'_>> = points.iter().filter(|p| p.1.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str("{\"name\":");
+    push_string_value(&mut out, name);
+    out.push_str(",\"gauge\":{\"dataPoints\":[");
+    for (i, (attrs, value)) in finite.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"attributes\":");
+        push_attributes(&mut out, attrs);
+        out.push_str(",\"timeUnixNano\":");
+        push_u64_string(&mut out, now_ns);
+        out.push_str(",\"asDouble\":");
+        push_f64(&mut out, *value);
+        out.push('}');
     }
     out.push_str("]}}");
     Some(out)
@@ -83,11 +155,10 @@ pub fn encode_otlp_json(
     now_unix_ns: u64,
     dropped: Option<u64>,
 ) -> Option<Vec<u8>> {
-    // `dropped` is emitted by plan 11-04.
-    let _ = dropped;
     let start_ns = snap.start_unix_ns.min(now_unix_ns);
-
     let mut metrics: Vec<String> = Vec::new();
+
+    // Same order as `MetricsRegistry::render_prometheus`; the dropped family is last.
     let routed: Vec<Point<'_>> = snap
         .messages_routed
         .iter()
@@ -102,10 +173,141 @@ pub fn encode_otlp_json(
             )
         })
         .collect();
-    if let Some(m) = sum_metric("postoffice_messages_routed_total", &routed, start_ns, now_unix_ns)
-    {
-        metrics.push(m);
+    metrics.extend(sum_metric(
+        "postoffice_messages_routed_total",
+        &routed,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    let errors: Vec<Point<'_>> = snap
+        .routing_errors
+        .iter()
+        .map(|((sb, err), n)| {
+            (
+                vec![("source_broker", sb.as_str()), ("error_type", err.as_str())],
+                *n as f64,
+            )
+        })
+        .collect();
+    metrics.extend(sum_metric(
+        "postoffice_routing_errors_total",
+        &errors,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    // Histogram `postoffice_routing_duration_seconds` is added by Task 2 of plan 11-04.
+
+    let dlq: Vec<Point<'_>> = snap
+        .dlq_messages
+        .iter()
+        .map(|((sb, db, dt), n)| {
+            (
+                vec![
+                    ("source_broker", sb.as_str()),
+                    ("dlq_broker", db.as_str()),
+                    ("dlq_topic", dt.as_str()),
+                ],
+                *n as f64,
+            )
+        })
+        .collect();
+    metrics.extend(sum_metric(
+        "postoffice_dlq_messages_total",
+        &dlq,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    let refused: Vec<Point<'_>> = snap
+        .dlq_refused
+        .iter()
+        .map(|((sb, reason), n)| {
+            (
+                vec![("source_broker", sb.as_str()), ("reason", reason.as_str())],
+                *n as f64,
+            )
+        })
+        .collect();
+    metrics.extend(sum_metric(
+        "postoffice_dlq_refused_total",
+        &refused,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    let ingress: Vec<Point<'_>> = snap
+        .ingress
+        .iter()
+        .map(|((sb, rule, act), n)| {
+            (
+                vec![
+                    ("source_broker", sb.as_str()),
+                    ("rule", rule.as_str()),
+                    ("action", act.as_str()),
+                ],
+                *n as f64,
+            )
+        })
+        .collect();
+    metrics.extend(sum_metric(
+        "postoffice_ingress_total",
+        &ingress,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    let senders: Vec<Point<'_>> = snap
+        .sender_events
+        .iter()
+        .map(|((sb, cat), n)| {
+            (
+                vec![("source_broker", sb.as_str()), ("category", cat.as_str())],
+                *n as f64,
+            )
+        })
+        .collect();
+    metrics.extend(sum_metric(
+        "postoffice_sender_events_total",
+        &senders,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    let inflight: Vec<Point<'_>> = snap
+        .inflight
+        .iter()
+        .map(|(sb, n)| (vec![("source_broker", sb.as_str())], (*n).max(0) as f64))
+        .collect();
+    metrics.extend(gauge_metric(
+        "postoffice_inflight_messages",
+        &inflight,
+        now_unix_ns,
+    ));
+
+    let control: Vec<Point<'_>> = snap
+        .control_events
+        .iter()
+        .map(|(res, n)| (vec![("result", res.as_str())], *n as f64))
+        .collect();
+    metrics.extend(sum_metric(
+        "postoffice_control_events_total",
+        &control,
+        start_ns,
+        now_unix_ns,
+    ));
+
+    if let Some(n) = dropped {
+        let pts: Vec<Point<'_>> = vec![(vec![("signal", "metrics")], n as f64)];
+        metrics.extend(sum_metric(
+            "postoffice_otel_dropped_total",
+            &pts,
+            start_ns,
+            now_unix_ns,
+        ));
     }
+
     if metrics.is_empty() {
         return None;
     }
@@ -118,9 +320,9 @@ pub fn encode_otlp_json(
 
     let mut out = String::new();
     out.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":");
-    write_attrs(&mut out, &res);
+    push_attributes(&mut out, &res);
     out.push_str("},\"scopeMetrics\":[{\"scope\":{\"name\":");
-    write_escaped_str(&mut out, SCOPE_NAME);
+    push_string_value(&mut out, SCOPE_NAME);
     out.push_str("},\"metrics\":[");
     out.push_str(&metrics.join(","));
     out.push_str("]}]}]}");
