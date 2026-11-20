@@ -127,11 +127,11 @@ Plans:
   2. `native/libpostoffice` builds with no new third-party Rust dependencies, and `scripts/verify_edge_profile.py` still passes the edge size and memory budget.
   3. Native export is off by default; with the collector down, native routing and acknowledgements are unaffected and the native export buffer stays bounded, drop-oldest (same gate as Phase 10).
 
-**Plans:** 8 plans
+**Plans:** 2/8 plans executed
 
 Plans:
-- [ ] 11-01-PLAN.md — Tracer: native OTLP export of one counter end to end (std-only exporter thread, config/encode/transport/worker seams, engine start/stop wiring) plus idempotent lifecycle, lazy dropped counter, panic/poison safety (OTEL-02)
-- [ ] 11-02-PLAN.md — Edge stripped-binary size gate and baseline recorded from pre-phase commit 7bb482b in `scripts/verify_edge_profile.py` (OTEL-02)
+- [x] 11-01-PLAN.md — Tracer: native OTLP export of one counter end to end (std-only exporter thread, config/encode/transport/worker seams, engine start/stop wiring) plus idempotent lifecycle, lazy dropped counter, panic/poison safety (OTEL-02)
+- [x] 11-02-PLAN.md — Edge stripped-binary size gate and baseline recorded from pre-phase commit 7bb482b in `scripts/verify_edge_profile.py` (OTEL-02)
 - [ ] 11-03-PLAN.md — Full `OTEL_*` configuration matrix in Rust (endpoint rules, https refused, interval/timeout/protocol, headers and resource attributes, redaction, hostile input) (OTEL-02)
 - [ ] 11-04-PLAN.md — Complete OTLP JSON encoder: all nine Phase 9 families, gauge, 15-bucket histogram, dropped counter (OTEL-02)
 - [ ] 11-05-PLAN.md — Transport and pipeline hardening: bounded drop-oldest queue (2048 batches + 16 MiB), strict HTTP/1.1 client, retry/drop classification, jittered backoff with Retry-After, recovery (OTEL-02)
@@ -195,7 +195,7 @@ Plans:
 | Tracks 1-4 (SDK, Edge, Soak, FLT-01/ADPT-01) | v3.1 | 4/4 tracks | Complete | 2026-11-08 |
 | 9. Native Metrics Parity | v3.2 | 4/4 | Complete    | 2026-11-17 |
 | 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 5/5 | Complete    | 2026-11-18 |
-| 11. Native OTLP Metrics Export | v3.2 | 0/8 | Planned | - |
+| 11. Native OTLP Metrics Export | v3.2 | 2/8 | In Progress | - |
 | 12. Distributed Tracing & Context Propagation | v3.2 | 0/TBD | Not started | - |
 | 13. OTLP Logs & DLQ Event Export | v3.2 | 0/TBD | Not started | - |
 | 14. Control Plane Runtime Config & Route-Filter Validation | v3.2 | 0/TBD | Not started | - |
