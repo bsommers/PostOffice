@@ -382,6 +382,19 @@ po_status_t po_engine_start_metrics_server(
 
 po_status_t po_engine_stop_metrics_server(po_engine_t *engine);
 
+/**
+ * Start / stop the native OTLP metrics exporter without a metrics server.
+ *
+ * Neither function takes configuration beyond the engine: the exporter is
+ * configured only from the OTEL_* environment. Both are idempotent and
+ * start is a no-op (still PO_OK) when no OTLP endpoint is configured. The
+ * exporter is also stopped automatically when the metrics server stops or
+ * the engine is freed. A null engine yields PO_ERR_INVALID_ARGUMENT.
+ * Additive: PO_ABI_VERSION is unchanged.
+ */
+po_status_t po_engine_start_otlp_export(po_engine_t *engine);
+po_status_t po_engine_stop_otlp_export(po_engine_t *engine);
+
 po_status_t po_engine_sync_redis(
     po_engine_t *engine,
     po_slice_t host,

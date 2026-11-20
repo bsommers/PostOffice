@@ -405,6 +405,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.po_engine_stop_metrics_server.argtypes = [ctypes.c_void_p]
     lib.po_engine_stop_metrics_server.restype = ctypes.c_int
 
+    lib.po_engine_start_otlp_export.argtypes = [ctypes.c_void_p]
+    lib.po_engine_start_otlp_export.restype = ctypes.c_int
+
+    lib.po_engine_stop_otlp_export.argtypes = [ctypes.c_void_p]
+    lib.po_engine_stop_otlp_export.restype = ctypes.c_int
+
     lib.po_engine_sync_redis.argtypes = [
         ctypes.c_void_p,
         PoSlice,
@@ -1114,6 +1120,18 @@ class NativeEngine:
 
     def stop_metrics_server(self) -> None:
         self._lib.po_engine_stop_metrics_server(self._handle)
+
+    def start_otlp_export(self) -> None:
+        """Starts native OTLP export from ``OTEL_*`` env (idempotent; no-op when unconfigured)."""
+        rc = self._lib.po_engine_start_otlp_export(self._handle)
+        if rc != PO_OK:
+            raise RuntimeError(f"po_engine_start_otlp_export failed ({rc})")
+
+    def stop_otlp_export(self) -> None:
+        """Stops native OTLP export (idempotent)."""
+        rc = self._lib.po_engine_stop_otlp_export(self._handle)
+        if rc != PO_OK:
+            raise RuntimeError(f"po_engine_stop_otlp_export failed ({rc})")
 
     def sync_from_redis(
         self,
