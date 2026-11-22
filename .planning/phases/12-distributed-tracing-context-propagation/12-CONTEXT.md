@@ -101,3 +101,10 @@ No specific requirements — open to standard approaches (W3C Trace Context sema
 
 *Phase: 12-Distributed Tracing & Context Propagation*
 *Context gathered: 2026-11-20*
+
+## Planning-time decisions (user-confirmed after research, 2026-11-21)
+- **D-07 (amends D-01):** Additive ABI call `po_engine_trace_end(handle, status)` is ALLOWED, with a bounded open-span handle table; optional `trace` key on `published[i]` only when tracing is on (default-off output byte-identical).
+- **D-08:** Generic `OTEL_EXPORTER_OTLP_ENDPOINT` also enables traces; `OTEL_TRACES_EXPORTER=none` opts out.
+- **D-09:** Edge size budget (~32 KiB headroom): Wave-0 measurement; if tracing cannot fit, STOP and escalate to the user. Never raise limits or re-baseline.
+- **D-10 (amends D-02):** Under `use_native_engine=True`, the Python Router still traces live adapter traffic.
+- Remaining research open questions (OQ2 WebSocket envelope fields, OQ3 route_id concrete-topic form, OQ8 dropped-counter units): follow the researcher's recommendations in 12-RESEARCH.md.
