@@ -200,11 +200,23 @@ def carrier_from_pairs(pairs: Any) -> Optional[Dict[str, str]]:
 
 
 def carrier_from_mapping(mapping: Any) -> Optional[Dict[str, str]]:
-    """Extracts a carrier from a header mapping (AMQP, HTTP, MQTT user properties); ``None`` when unusable."""
+    """Extracts a carrier from a header mapping (AMQP, HTTP, MQTT user properties); ``None`` when unusable.
+
+    Accepts a ``Mapping`` or any object exposing ``get`` (and optionally ``items``), such as
+    ``http.client.HTTPMessage``.
+    """
     try:
-        if not isinstance(mapping, Mapping):
+        if mapping is None or isinstance(mapping, (str, bytes, bytearray)):
             return None
-        return _carrier(list(mapping.items()))
+        if isinstance(mapping, Mapping):
+            return _carrier(list(mapping.items()))
+        getter = getattr(mapping, "get", None)
+        if not callable(getter):
+            return None
+        lister = getattr(mapping, "items", None)
+        if callable(lister):
+            return _carrier(list(lister()))
+        return _carrier([(key, getter(key)) for key in ("traceparent", "tracestate")])
     except Exception:
         return None
 
@@ -238,6 +250,14 @@ def _threshold(ratio: float) -> int:
         return int(ratio * _SAMPLER_SPACE)
     except Exception:
         return int(_SAMPLER_SPACE)
+
+
+def sampled_by_ratio(trace_id: Any, ratio: Any) -> bool:
+    """Ratio sampler decision for a trace-id (C4): ``low56(trace_id) < floor(ratio * 2**56)`` (never raises)."""
+    try:
+        return int(trace_id[-14:], 16) < _threshold(ratio)
+    except Exception:
+        return False
 
 
 def _truncate(text: str) -> str:
@@ -275,17 +295,20 @@ class Span:
         self.status = STATUS_UNSET
         self.attributes: Dict[str, Any] = {}
 
-    def set_attribute(self, key: str, value: Any) -> None:
+    def set_attribute(self, key: Any, value: Any) -> None:
         """Sets a whitelisted attribute; unknown keys and unsupported value types are dropped silently."""
-        allowed = _ATTR_WHITELIST.get(self.name)
-        if allowed is None or key not in allowed:
-            return
-        if key == _BODY_SIZE:
-            if isinstance(value, int) and not isinstance(value, bool):
-                self.attributes[key] = value
-            return
-        if isinstance(value, str):
-            self.attributes[key] = _truncate(value)
+        try:
+            allowed = _ATTR_WHITELIST.get(self.name)
+            if allowed is None or not isinstance(key, str) or key not in allowed:
+                return
+            if key == _BODY_SIZE:
+                if isinstance(value, int) and not isinstance(value, bool):
+                    self.attributes[key] = value
+                return
+            if isinstance(value, str):
+                self.attributes[key] = _truncate(value)
+        except Exception:
+            logger.debug("Trace attribute rejected", exc_info=True)
 
     def end(self, status: int) -> None:
         self.end_ns = time.time_ns()
@@ -351,9 +374,6 @@ class EgressSpan:
             return None
 
         return _error
-
-
-_NOOP_EGRESS_HEADERS: Dict[str, str] = {}
 
 
 class IngressScope:
@@ -437,17 +457,20 @@ class IngressScope:
 
     def finish(self) -> None:
         """Ends route then ingress (idempotent). Egress spans end independently."""
-        try:
-            route = self._route
-            if route is not None and not self._route_done:
-                self._route_done = True
+        route = self._route
+        if route is not None and not self._route_done:
+            self._route_done = True
+            try:
                 self._emit(route, STATUS_OK)
-            ingress = self._ingress
-            if ingress is not None and not self._ingress_done:
-                self._ingress_done = True
+            except Exception:
+                logger.debug("Trace route end failed", exc_info=True)
+        ingress = self._ingress
+        if ingress is not None and not self._ingress_done:
+            self._ingress_done = True
+            try:
                 self._emit(ingress, STATUS_OK)
-        except Exception:
-            logger.debug("Trace finish failed", exc_info=True)
+            except Exception:
+                logger.debug("Trace ingress end failed", exc_info=True)
 
     def start_egress(
         self,
@@ -459,7 +482,7 @@ class IngressScope:
     ) -> EgressSpan:
         try:
             if not self._enabled:
-                return EgressSpan(None, None, _NOOP_EGRESS_HEADERS)
+                return EgressSpan(None, None, {})
             span_id = _new_id(64)
             span: Optional[Span] = None
             if self._sampled:
@@ -481,7 +504,7 @@ class IngressScope:
             return EgressSpan(self._sink, span, headers)
         except Exception:
             logger.debug("Trace start_egress failed", exc_info=True)
-            return EgressSpan(None, None, _NOOP_EGRESS_HEADERS)
+            return EgressSpan(None, None, {})
 
 
 class Tracer:
@@ -509,10 +532,15 @@ class Tracer:
         try:
             parsed = None
             trace_state = None
-            if carrier:
-                parsed = parse_traceparent(carrier.get("traceparent"))
-                if parsed is not None:
-                    trace_state = valid_tracestate(carrier.get("tracestate"))
+            try:
+                if carrier:
+                    parsed = parse_traceparent(carrier.get("traceparent"))
+                    if parsed is not None:
+                        trace_state = valid_tracestate(carrier.get("tracestate"))
+            except Exception:
+                # A hostile carrier object is treated as absent: a new root trace, still routed.
+                parsed = None
+                trace_state = None
             if parsed is not None:
                 trace_id, parent_id, sampled = parsed
             else:
