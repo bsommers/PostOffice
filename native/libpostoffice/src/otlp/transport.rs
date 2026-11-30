@@ -162,14 +162,19 @@ impl JitterRng {
         }
     }
 
-    /// Uniform value in `0.0..1.0`.
-    pub fn next_f64(&mut self) -> f64 {
+    /// Next raw 64-bit value (xorshift64).
+    pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         self.state = x;
-        (x >> 11) as f64 / (1u64 << 53) as f64
+        x
+    }
+
+    /// Uniform value in `0.0..1.0`.
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 

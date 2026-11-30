@@ -1,10 +1,14 @@
-//! Environment configuration for the native OTLP/HTTP metrics exporter (D-04).
+//! Environment configuration for the native OTLP/HTTP metrics and traces exporters (D-04, D-06).
 //!
 //! Std only, never panics. Parsing goes through an injectable lookup so tests never touch the
 //! process environment. Warnings never contain header values, attribute values, userinfo, path
 //! or query; endpoints are only ever mentioned through [`redact_endpoint`].
 
+use super::trace::TraceSettings;
+
 pub const DEFAULT_INTERVAL_MS: u64 = 60_000;
+/// `OTEL_BSP_SCHEDULE_DELAY` default: how often finished spans are flushed.
+pub const DEFAULT_FLUSH_DELAY_MS: u64 = 5_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_SERVICE_NAME: &str = "postoffice";
 pub const SDK_LANGUAGE: &str = "rust";
@@ -161,10 +165,11 @@ fn has_userinfo(url: &str) -> bool {
     }
 }
 
-fn parse_endpoint(url: &str, warnings: &mut Vec<String>) -> Option<Endpoint> {
+/// `signal` is the lowercase signal name used in warning text (`metrics` or `traces`).
+fn parse_endpoint(url: &str, signal: &str, warnings: &mut Vec<String>) -> Option<Endpoint> {
     if has_userinfo(url) {
         warnings.push(format!(
-            "native metrics export disabled: credentials in the endpoint URL are not allowed for \
+            "native {signal} export disabled: credentials in the endpoint URL are not allowed for \
              {}; supply them through OTEL_EXPORTER_OTLP_HEADERS",
             redact_endpoint(url)
         ));
@@ -174,7 +179,7 @@ fn parse_endpoint(url: &str, warnings: &mut Vec<String>) -> Option<Endpoint> {
         Some(p) => p,
         None => {
             warnings.push(format!(
-                "OTLP endpoint {} is not a valid URL; native metrics export disabled",
+                "OTLP endpoint {} is not a valid URL; native {signal} export disabled",
                 redact_endpoint(url)
             ));
             return None;
@@ -184,15 +189,16 @@ fn parse_endpoint(url: &str, warnings: &mut Vec<String>) -> Option<Endpoint> {
         "http" => {}
         "https" => {
             warnings.push(format!(
-                "OTLP endpoint {} uses https but native export has no TLS support; native metrics \
-                 export disabled (send to a local collector or sidecar over http instead)",
+                "OTLP endpoint {} uses https but native export has no TLS support; native \
+                 {signal} export disabled (send to a local collector or sidecar over http \
+                 instead)",
                 parts.display()
             ));
             return None;
         }
         _ => {
             warnings.push(format!(
-                "OTLP endpoint {} has an unsupported scheme; native metrics export disabled",
+                "OTLP endpoint {} has an unsupported scheme; native {signal} export disabled",
                 parts.display()
             ));
             return None;
@@ -412,6 +418,132 @@ fn merge_headers(
     merged
 }
 
+/// Variable names that differ per signal; everything else is shared.
+struct SignalVars {
+    /// Lowercase signal name used in warning text.
+    name: &'static str,
+    protocol: &'static str,
+    timeout: &'static str,
+    headers: &'static str,
+}
+
+const METRICS_VARS: SignalVars = SignalVars {
+    name: "metrics",
+    protocol: "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    timeout: "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
+    headers: "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+};
+
+const TRACES_VARS: SignalVars = SignalVars {
+    name: "traces",
+    protocol: "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    timeout: "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+    headers: "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+};
+
+type Pairs = Vec<(String, String)>;
+
+/// Protocol, timeout, headers and resource attributes: identical rules for both signals.
+/// `None` means the signal is disabled (grpc); the reason is already in `warnings`.
+fn parse_signal_tail(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    sig: &SignalVars,
+    warnings: &mut Vec<String>,
+) -> Option<(u64, Pairs, Pairs)> {
+    let protocol = first_nonempty(lookup, &[sig.protocol, "OTEL_EXPORTER_OTLP_PROTOCOL"])
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
+    if protocol == "grpc" {
+        warnings.push(format!(
+            "native {} export disabled: grpc protocol is not supported (use http/json)",
+            sig.name
+        ));
+        return None;
+    }
+    if !protocol.is_empty() && protocol != "http/protobuf" && protocol != "http/json" {
+        warnings.push("OTLP protocol is not recognized; sending OTLP/HTTP JSON".to_string());
+    }
+
+    let timeout_ms = match first_nonempty(lookup, &[sig.timeout, "OTEL_EXPORTER_OTLP_TIMEOUT"]) {
+        None => DEFAULT_TIMEOUT_MS,
+        Some(raw) => match parse_positive_u64(&raw) {
+            Some(n) => n,
+            None => {
+                warnings.push(format!(
+                    "OTLP timeout must be a positive integer (ms); using default {} ms",
+                    DEFAULT_TIMEOUT_MS
+                ));
+                DEFAULT_TIMEOUT_MS
+            }
+        },
+    };
+
+    let mut kv = |name: &str, is_header: bool| {
+        let raw = first_nonempty(lookup, &[name]).unwrap_or_default();
+        let (entries, kv_warnings) = parse_kv_list(&raw, is_header);
+        warnings.extend(kv_warnings);
+        entries
+    };
+    let generic_headers = kv("OTEL_EXPORTER_OTLP_HEADERS", true);
+    let signal_headers = kv(sig.headers, true);
+    let mut resource_attributes = kv("OTEL_RESOURCE_ATTRIBUTES", false);
+    let headers = merge_headers(generic_headers, signal_headers);
+    if let Some(name) = first_nonempty(lookup, &["OTEL_SERVICE_NAME"]) {
+        set_attribute(&mut resource_attributes, "service.name", name);
+    }
+    set_attribute_default(&mut resource_attributes, "service.name", DEFAULT_SERVICE_NAME);
+    set_attribute_default(&mut resource_attributes, "telemetry.sdk.language", SDK_LANGUAGE);
+    super::sort_stable_by(&mut resource_attributes, |a, b| a.0 > b.0);
+    Some((timeout_ms, headers, resource_attributes))
+}
+
+/// `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` to a ratio in `[0, 1]`. Every sampler
+/// stays parent-based; an unknown name fails closed (`None`, one warning); a bad argument warns
+/// once and uses 1.0. Warnings carry variable names, never values.
+fn parse_sampler(lookup: &dyn Fn(&str) -> Option<String>, warnings: &mut Vec<String>) -> Option<f64> {
+    let fixed = match first_nonempty(lookup, &["OTEL_TRACES_SAMPLER"]) {
+        None => None,
+        Some(name) => {
+            let is = |candidate: &str| name.eq_ignore_ascii_case(candidate);
+            if is("parentbased_traceidratio") || is("traceidratio") {
+                None
+            } else if is("parentbased_always_on") || is("always_on") {
+                Some(1.0)
+            } else if is("parentbased_always_off") || is("always_off") {
+                Some(0.0)
+            } else {
+                warnings.push(
+                    "OTEL_TRACES_SAMPLER is not recognized; native tracing disabled".to_string(),
+                );
+                return None;
+            }
+        }
+    };
+    if let Some(ratio) = fixed {
+        return Some(ratio);
+    }
+    Some(match first_nonempty(lookup, &["OTEL_TRACES_SAMPLER_ARG"]) {
+        None => 1.0,
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(r) if r.is_finite() && (0.0..=1.0).contains(&r) => r,
+            _ => {
+                warnings.push(
+                    "OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1; using 1.0"
+                        .to_string(),
+                );
+                1.0
+            }
+        },
+    })
+}
+
+/// Prints each warning to stderr prefixed `postoffice: `.
+pub(crate) fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("postoffice: {w}");
+    }
+}
+
 impl OtlpConfig {
     /// Pure parse of the `OTEL_*` variables (mirrors `otel/config.py`).
     pub fn parse(lookup: &dyn Fn(&str) -> Option<String>) -> ConfigOutcome {
@@ -434,7 +566,7 @@ impl OtlpConfig {
         } else {
             return none(warnings);
         };
-        let endpoint = match parse_endpoint(&url, &mut warnings) {
+        let endpoint = match parse_endpoint(&url, "metrics", &mut warnings) {
             Some(e) => e,
             None => return none(warnings),
         };
@@ -454,67 +586,11 @@ impl OtlpConfig {
             },
         };
 
-        let protocol = first_nonempty(
-            lookup,
-            &[
-                "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-                "OTEL_EXPORTER_OTLP_PROTOCOL",
-            ],
-        )
-        .map(|p| p.to_ascii_lowercase())
-        .unwrap_or_default();
-        if protocol == "grpc" {
-            warnings.push(
-                "native metrics export disabled: grpc protocol is not supported (use http/json)"
-                    .to_string(),
-            );
-            return none(warnings);
-        }
-        if !protocol.is_empty() && protocol != "http/protobuf" && protocol != "http/json" {
-            warnings.push("OTLP protocol is not recognized; sending OTLP/HTTP JSON".to_string());
-        }
-
-        let timeout_ms = match first_nonempty(
-            lookup,
-            &[
-                "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
-                "OTEL_EXPORTER_OTLP_TIMEOUT",
-            ],
-        ) {
-            None => DEFAULT_TIMEOUT_MS,
-            Some(raw) => match parse_positive_u64(&raw) {
-                Some(n) => n,
-                None => {
-                    warnings.push(format!(
-                        "OTLP timeout must be a positive integer (ms); using default {} ms",
-                        DEFAULT_TIMEOUT_MS
-                    ));
-                    DEFAULT_TIMEOUT_MS
-                }
-            },
-        };
-
-        let mut kv = |name: &str, is_header: bool| {
-            let raw = first_nonempty(lookup, &[name]).unwrap_or_default();
-            let (entries, kv_warnings) = parse_kv_list(&raw, is_header);
-            warnings.extend(kv_warnings);
-            entries
-        };
-        let generic_headers = kv("OTEL_EXPORTER_OTLP_HEADERS", true);
-        let metrics_headers = kv("OTEL_EXPORTER_OTLP_METRICS_HEADERS", true);
-        let mut resource_attributes = kv("OTEL_RESOURCE_ATTRIBUTES", false);
-        let headers = merge_headers(generic_headers, metrics_headers);
-        if let Some(name) = first_nonempty(lookup, &["OTEL_SERVICE_NAME"]) {
-            set_attribute(&mut resource_attributes, "service.name", name);
-        }
-        set_attribute_default(
-            &mut resource_attributes,
-            "service.name",
-            DEFAULT_SERVICE_NAME,
-        );
-        set_attribute_default(&mut resource_attributes, "telemetry.sdk.language", SDK_LANGUAGE);
-        super::sort_stable_by(&mut resource_attributes, |a, b| a.0 > b.0);
-
+        let (timeout_ms, headers, resource_attributes) =
+            match parse_signal_tail(lookup, &METRICS_VARS, &mut warnings) {
+                Some(t) => t,
+                None => return none(warnings),
+            };
         ConfigOutcome {
             config: Some(OtlpConfig {
                 endpoint,
@@ -527,6 +603,85 @@ impl OtlpConfig {
         }
     }
 
+    /// Pure parse of the traces variables (12-CONTRACT.md C5). `interval_ms` of the returned
+    /// config carries the batch flush delay; the sampler ratio comes back separately because
+    /// `OtlpConfig` derives `Eq`. Metrics-only variables are never read.
+    pub fn parse_traces(lookup: &dyn Fn(&str) -> Option<String>) -> (ConfigOutcome, TraceSettings) {
+        let mut warnings: Vec<String> = Vec::new();
+        let off = |warnings: Vec<String>| {
+            (
+                ConfigOutcome {
+                    config: None,
+                    warnings,
+                },
+                TraceSettings::default(),
+            )
+        };
+        let disabled = |name: &str| {
+            first_nonempty(lookup, &[name]).map_or(false, |v| v.eq_ignore_ascii_case("true"))
+        };
+        if disabled("OTEL_SDK_DISABLED") {
+            return off(warnings);
+        }
+        if first_nonempty(lookup, &["OTEL_TRACES_EXPORTER"])
+            .map_or(false, |v| v.eq_ignore_ascii_case("none"))
+        {
+            return off(warnings);
+        }
+        let url = if let Some(e) = first_nonempty(lookup, &["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]) {
+            e
+        } else if let Some(e) = first_nonempty(lookup, &["OTEL_EXPORTER_OTLP_ENDPOINT"]) {
+            format!("{}/v1/traces", e.trim_end_matches('/'))
+        } else {
+            return off(warnings);
+        };
+        let endpoint = match parse_endpoint(&url, "traces", &mut warnings) {
+            Some(e) => e,
+            None => return off(warnings),
+        };
+        let ratio = match parse_sampler(lookup, &mut warnings) {
+            Some(r) => r,
+            None => return off(warnings),
+        };
+        let flush_ms = match first_nonempty(lookup, &["OTEL_BSP_SCHEDULE_DELAY"]) {
+            None => DEFAULT_FLUSH_DELAY_MS,
+            Some(raw) => parse_positive_u64(&raw).unwrap_or_else(|| {
+                warnings.push(
+                    "OTEL_BSP_SCHEDULE_DELAY must be a positive integer of milliseconds; using \
+                     default 5000 ms"
+                        .to_string(),
+                );
+                DEFAULT_FLUSH_DELAY_MS
+            }),
+        };
+        let (timeout_ms, headers, resource_attributes) =
+            match parse_signal_tail(lookup, &TRACES_VARS, &mut warnings) {
+                Some(t) => t,
+                None => return off(warnings),
+            };
+        (
+            ConfigOutcome {
+                config: Some(OtlpConfig {
+                    endpoint,
+                    headers,
+                    resource_attributes,
+                    interval_ms: flush_ms,
+                    timeout_ms,
+                }),
+                warnings,
+            },
+            TraceSettings { ratio },
+        )
+    }
+
+    /// Traces configuration from `std::env`; each warning goes to stderr prefixed `postoffice: `.
+    pub fn traces_from_env() -> Option<(OtlpConfig, TraceSettings)> {
+        let lookup = |name: &str| std::env::var(name).ok();
+        let (outcome, settings) = Self::parse_traces(&lookup);
+        print_warnings(&outcome.warnings);
+        outcome.config.map(|c| (c, settings))
+    }
+
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<OtlpConfig> {
         Self::parse(lookup).config
     }
@@ -536,9 +691,7 @@ impl OtlpConfig {
     pub fn from_env() -> Option<OtlpConfig> {
         let lookup = |name: &str| std::env::var(name).ok();
         let outcome = Self::parse(&lookup);
-        for w in &outcome.warnings {
-            eprintln!("postoffice: {w}");
-        }
+        print_warnings(&outcome.warnings);
         outcome.config
     }
 }
@@ -1177,6 +1330,323 @@ mod tests {
                 "OTEL_SDK_DISABLED",
             ] {
                 let _ = OtlpConfig::parse(&lookup_of(&[BASE, (var, h.as_str())]));
+            }
+        }
+    }
+
+    mod traces {
+        use super::*;
+        use crate::otlp::trace::TraceSettings;
+
+        const T_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+        const T_HEADERS: &str = "OTEL_EXPORTER_OTLP_TRACES_HEADERS";
+        const SAMPLER: &str = "OTEL_TRACES_SAMPLER";
+        const SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
+        const DELAY: &str = "OTEL_BSP_SCHEDULE_DELAY";
+
+        fn t(pairs: &[(&str, &str)]) -> (ConfigOutcome, TraceSettings) {
+            OtlpConfig::parse_traces(&lookup_of(pairs))
+        }
+
+        fn t_cfg(pairs: &[(&str, &str)]) -> OtlpConfig {
+            t(pairs).0.config.expect("traces config")
+        }
+
+        fn t_off_one_warning(pairs: &[(&str, &str)]) -> String {
+            let (out, _) = t(pairs);
+            assert!(out.config.is_none(), "expected disabled for {pairs:?}");
+            assert_eq!(out.warnings.len(), 1, "{pairs:?} -> {:?}", out.warnings);
+            out.warnings[0].clone()
+        }
+
+        fn t_silent_off(pairs: &[(&str, &str)]) {
+            let (out, _) = t(pairs);
+            assert!(out.config.is_none(), "{pairs:?}");
+            assert!(out.warnings.is_empty(), "{pairs:?} -> {:?}", out.warnings);
+        }
+
+        #[test]
+        fn neither_endpoint_means_off_and_silent_even_with_other_settings() {
+            t_silent_off(&[]);
+            t_silent_off(&[(SAMPLER, "bogus"), (SAMPLER_ARG, "bogus"), (DELAY, "bogus")]);
+            t_silent_off(&[(T_ENDPOINT, "  "), (GENERIC, "")]);
+            // A metrics-only endpoint never enables traces.
+            t_silent_off(&[(METRICS, "http://h:4318/v1/metrics")]);
+        }
+
+        #[test]
+        fn traces_endpoint_is_used_as_given_and_wins_over_the_base() {
+            let cfg = t_cfg(&[(GENERIC, "http://g:1"), (T_ENDPOINT, "http://h:4318/custom/x?y=1")]);
+            assert_eq!(cfg.endpoint.host, "h");
+            assert_eq!(cfg.endpoint.target, "/custom/x?y=1");
+            let cfg = t_cfg(&[(T_ENDPOINT, "http://h:4318")]);
+            assert_eq!(cfg.endpoint.target, "/");
+        }
+
+        #[test]
+        fn base_endpoint_also_enables_traces_with_the_v1_traces_path() {
+            for (url, target, port) in [
+                ("http://h:4318", "/v1/traces", 4318),
+                ("http://h:4318/", "/v1/traces", 4318),
+                ("http://h:4318///", "/v1/traces", 4318),
+                ("http://h/otel", "/otel/v1/traces", 80),
+            ] {
+                let cfg = t_cfg(&[(GENERIC, url)]);
+                assert_eq!(cfg.endpoint.target, target, "{url}");
+                assert_eq!(cfg.endpoint.port, port, "{url}");
+            }
+            let cfg = t_cfg(&[BASE]);
+            assert_eq!(cfg.interval_ms, 5000, "flush delay default");
+            assert_eq!(cfg.timeout_ms, DEFAULT_TIMEOUT_MS);
+            assert!(cfg
+                .resource_attributes
+                .contains(&("telemetry.sdk.language".to_string(), "rust".to_string())));
+            assert!(cfg
+                .resource_attributes
+                .contains(&("service.name".to_string(), "postoffice".to_string())));
+        }
+
+        #[test]
+        fn exporter_none_and_sdk_disabled_opt_out_silently() {
+            for v in ["none", "NONE", " None "] {
+                t_silent_off(&[BASE, ("OTEL_TRACES_EXPORTER", v)]);
+            }
+            for v in ["otlp", "console", "", "  "] {
+                assert!(t(&[BASE, ("OTEL_TRACES_EXPORTER", v)]).0.config.is_some(), "{v:?}");
+            }
+            for v in ["true", "TRUE", " True "] {
+                t_silent_off(&[BASE, ("OTEL_SDK_DISABLED", v)]);
+            }
+            assert!(t(&[BASE, ("OTEL_SDK_DISABLED", "false")]).0.config.is_some());
+            // The metrics parser ignores the traces opt-out.
+            assert!(run(&[BASE, ("OTEL_TRACES_EXPORTER", "none")]).config.is_some());
+        }
+
+        #[test]
+        fn traces_headers_override_generic_ones_per_name() {
+            let cfg = t_cfg(&[
+                BASE,
+                (HEADERS, "X-Tenant=a,keep=1"),
+                (T_HEADERS, "x-tenant=b"),
+                (METRICS_HEADERS, "metrics-only=1"),
+            ]);
+            assert_eq!(cfg.headers, pairs(&[("keep", "1"), ("x-tenant", "b")]));
+        }
+
+        #[test]
+        fn timeout_precedence_and_invalid_fallback() {
+            assert_eq!(t_cfg(&[BASE, ("OTEL_EXPORTER_OTLP_TIMEOUT", "2500")]).timeout_ms, 2500);
+            let cfg = t_cfg(&[
+                BASE,
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "2500"),
+                ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "100"),
+                ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "9"),
+            ]);
+            assert_eq!(cfg.timeout_ms, 100);
+            for bad in ["abc", "0", "-1", "99999999999999999999999"] {
+                let (out, _) = t(&[BASE, ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", bad)]);
+                assert_eq!(out.config.expect("stays on").timeout_ms, 5000, "{bad}");
+                assert_eq!(out.warnings.len(), 1, "{bad}");
+                assert!(!out.warnings[0].contains(bad) || bad.len() < 2);
+            }
+        }
+
+        #[test]
+        fn grpc_disables_and_unknown_protocols_warn_once() {
+            let w = t_off_one_warning(&[BASE, ("OTEL_EXPORTER_OTLP_PROTOCOL", " GRPC ")]);
+            assert!(w.to_ascii_lowercase().contains("grpc") && w.contains("traces"), "{w}");
+            t_off_one_warning(&[
+                BASE,
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
+                ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc"),
+            ]);
+            let (out, _) = t(&[
+                BASE,
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+                ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json"),
+            ]);
+            assert!(out.config.is_some() && out.warnings.is_empty());
+            // A metrics-only grpc setting never disables traces.
+            let (out, _) = t(&[BASE, ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "grpc")]);
+            assert!(out.config.is_some() && out.warnings.is_empty());
+            let (out, _) = t(&[BASE, ("OTEL_EXPORTER_OTLP_PROTOCOL", "weird-r3dact")]);
+            assert!(out.config.is_some());
+            assert_eq!(out.warnings.len(), 1);
+            assert!(!out.warnings[0].contains("r3dact"));
+        }
+
+        #[test]
+        fn sampler_names_and_ratio_matrix() {
+            let ratio = |extra: &[(&str, &str)]| -> f64 {
+                let mut v = vec![BASE];
+                v.extend_from_slice(extra);
+                let (out, s) = t(&v);
+                assert!(out.config.is_some(), "{extra:?}");
+                s.ratio
+            };
+            assert_eq!(ratio(&[]), 1.0);
+            assert_eq!(ratio(&[(SAMPLER_ARG, "0.25")]), 0.25);
+            assert_eq!(ratio(&[(SAMPLER, "traceidratio"), (SAMPLER_ARG, "0.5")]), 0.5);
+            assert_eq!(ratio(&[(SAMPLER, "parentbased_traceidratio"), (SAMPLER_ARG, " 0.75 ")]), 0.75);
+            assert_eq!(ratio(&[(SAMPLER, "ParentBased_TraceIdRatio"), (SAMPLER_ARG, "0")]), 0.0);
+            assert_eq!(ratio(&[(SAMPLER, "traceidratio"), (SAMPLER_ARG, "1")]), 1.0);
+            for name in ["always_on", "parentbased_always_on"] {
+                assert_eq!(ratio(&[(SAMPLER, name), (SAMPLER_ARG, "0.1")]), 1.0, "{name}");
+                // The argument is ignored for the always_* names, even a bad one, silently.
+                let (out, _) = t(&[BASE, (SAMPLER, name), (SAMPLER_ARG, "junk")]);
+                assert!(out.warnings.is_empty(), "{name}");
+            }
+            for name in ["always_off", "parentbased_always_off"] {
+                assert_eq!(ratio(&[(SAMPLER, name), (SAMPLER_ARG, "0.9")]), 0.0, "{name}");
+            }
+        }
+
+        #[test]
+        fn unknown_sampler_warns_once_and_disables_without_leaking_the_name() {
+            for bad in ["jaeger_remote", "xray-r3dact", "parentbased_traceidratio2"] {
+                let w = t_off_one_warning(&[BASE, (SAMPLER, bad)]);
+                assert!(w.contains("OTEL_TRACES_SAMPLER"), "{w}");
+                assert!(!w.contains("r3dact") && !w.contains("jaeger"), "{w}");
+            }
+        }
+
+        #[test]
+        fn bad_sampler_argument_warns_once_and_uses_one() {
+            for bad in ["abc", "-0.1", "1.5", "nan", "NaN", "inf", "-inf", "1e9", "0x1"] {
+                let (out, s) = t(&[BASE, (SAMPLER, "traceidratio"), (SAMPLER_ARG, bad)]);
+                assert!(out.config.is_some(), "{bad}");
+                assert_eq!(s.ratio, 1.0, "{bad}");
+                assert_eq!(out.warnings.len(), 1, "{bad}: {:?}", out.warnings);
+                assert!(out.warnings[0].contains("OTEL_TRACES_SAMPLER_ARG"));
+                assert!(!out.warnings[0].contains(bad) || bad.len() < 2, "{bad}");
+            }
+            // Blank counts as unset.
+            let (out, s) = t(&[BASE, (SAMPLER_ARG, "  ")]);
+            assert!(out.warnings.is_empty() && s.ratio == 1.0);
+            let (_, s) = t(&[BASE, (SAMPLER_ARG, "1e-1")]);
+            assert_eq!(s.ratio, 0.1);
+        }
+
+        #[test]
+        fn flush_delay_valid_invalid_and_default() {
+            assert_eq!(t_cfg(&[BASE, (DELAY, " 250 ")]).interval_ms, 250);
+            assert_eq!(t_cfg(&[BASE, (DELAY, "")]).interval_ms, 5000);
+            for bad in ["0", "-5", "abc", "1.5", "99999999999999999999999"] {
+                let (out, _) = t(&[BASE, (DELAY, bad)]);
+                assert_eq!(out.config.expect("stays on").interval_ms, 5000, "{bad}");
+                assert_eq!(out.warnings.len(), 1, "{bad}");
+                assert!(out.warnings[0].contains("OTEL_BSP_SCHEDULE_DELAY"));
+                assert!(!out.warnings[0].contains(bad) || bad.len() < 2);
+            }
+        }
+
+        #[test]
+        fn metrics_only_variables_never_disable_traces() {
+            for (k, v) in [
+                ("OTEL_METRIC_EXPORT_INTERVAL", "0"),
+                ("OTEL_METRIC_EXPORT_INTERVAL", "abc"),
+                ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "ftp://bad"),
+                ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "x"),
+                ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "grpc"),
+                (METRICS_HEADERS, "bad key=1"),
+            ] {
+                let (out, _) = t(&[BASE, (k, v)]);
+                assert!(out.config.is_some(), "{k}");
+                assert!(out.warnings.is_empty(), "{k}: {:?}", out.warnings);
+            }
+        }
+
+        #[test]
+        fn https_userinfo_and_bad_endpoints_are_refused_like_metrics() {
+            let w = t_off_one_warning(&[(T_ENDPOINT, "https://collector.example:4318/p4th?t0ken=1")]);
+            assert!(w.contains("no TLS") && w.contains("sidecar") && w.contains("traces"), "{w}");
+            assert!(w.contains("https://collector.example:4318"));
+            assert!(!w.contains("p4th") && !w.contains("t0ken"), "{w}");
+            let w = t_off_one_warning(&[(GENERIC, "http://u53r:p4ss@h:4318")]);
+            assert!(!w.contains("u53r") && !w.contains("p4ss"), "{w}");
+            for bad in ["ftp://x", "http://", "host:4318", "http://h:99999", "http://h x/p"] {
+                t_off_one_warning(&[(T_ENDPOINT, bad)]);
+            }
+            // The metrics wording is unchanged by the shared parser.
+            let w = assert_off_one_warning(&[(METRICS, "https://h:4318")]);
+            assert!(w.contains("native metrics export disabled"), "{w}");
+        }
+
+        #[test]
+        fn resource_attributes_follow_the_metrics_rules() {
+            let cfg = t_cfg(&[
+                BASE,
+                (ATTRS, "team=a%20b,service.name=from-attrs"),
+                ("OTEL_SERVICE_NAME", "from-env"),
+            ]);
+            assert_eq!(attr(&cfg.resource_attributes, "service.name"), Some("from-env"));
+            assert_eq!(attr(&cfg.resource_attributes, "team"), Some("a b"));
+            assert_eq!(attr(&cfg.resource_attributes, "telemetry.sdk.language"), Some("rust"));
+            let keys: Vec<&String> = cfg.resource_attributes.iter().map(|(k, _)| k).collect();
+            let mut sorted = keys.clone();
+            sorted.sort();
+            assert_eq!(keys, sorted);
+        }
+
+        #[test]
+        fn no_warning_contains_a_secret_value() {
+            let mut all: Vec<String> = Vec::new();
+            for sampler in ["bogus-r3dact", "traceidratio"] {
+                let (out, _) = t(&[
+                    (GENERIC, "http://h:4318"),
+                    (HEADERS, "Authorization=s3cret,bad key=s3cret,host=s3cret"),
+                    (T_HEADERS, "y=s3cret\u{1},z=%E2%82%ACs3cret"),
+                    (ATTRS, "tok=r3dact,noeq,bad key=r3dact,c=r3dact%0A"),
+                    ("OTEL_EXPORTER_OTLP_PROTOCOL", "weird-r3dact"),
+                    ("OTEL_EXPORTER_OTLP_TIMEOUT", "r3dact"),
+                    (SAMPLER, sampler),
+                    (SAMPLER_ARG, "r3dact"),
+                    (DELAY, "r3dact"),
+                ]);
+                all.extend(out.warnings);
+            }
+            for url in [
+                "http://u53r:p4ss@h:4318/p4th?qu3ry=1",
+                "https://u53r:p4ss@h:4318/p4th?qu3ry=1",
+                "ftp://u53r:p4ss@h:4318/p4th?qu3ry=1",
+                "http://h:99999/p4th?qu3ry=1",
+            ] {
+                all.extend(t(&[(T_ENDPOINT, url)]).0.warnings);
+            }
+            assert!(all.len() >= 10, "{all:?}");
+            for w in &all {
+                for secret in ["s3cret", "r3dact", "u53r", "p4ss", "p4th", "qu3ry"] {
+                    assert!(!w.contains(secret), "{w}");
+                }
+            }
+        }
+
+        #[test]
+        fn hostile_values_never_panic() {
+            let big = "a".repeat(1 << 20);
+            let hostile = [
+                big.as_str(),
+                "\u{0}",
+                "\u{65e5}\u{672c}\u{1f600}",
+                "%",
+                ",,,",
+                "http://[",
+                "1e999999999",
+                "0.5\u{0}",
+            ];
+            for h in hostile {
+                for var in [
+                    SAMPLER,
+                    SAMPLER_ARG,
+                    DELAY,
+                    "OTEL_TRACES_EXPORTER",
+                    T_ENDPOINT,
+                    T_HEADERS,
+                    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+                    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+                ] {
+                    let _ = t(&[BASE, (var, h)]);
+                }
             }
         }
     }
