@@ -1409,6 +1409,55 @@ mod tests {
             assert!(tracer_of(&engine).is_none());
         }
 
+        fn render(engine: &Engine) -> String {
+            engine.state.lock().unwrap().metrics.render_prometheus()
+        }
+
+        #[test]
+        fn the_traces_dropped_counter_is_the_registry_counter_and_counts_evictions() {
+            let c = ScriptedCollector::start(vec![respond(200)]);
+            let mut engine = Engine::new(100);
+            assert!(engine.state.lock().unwrap().metrics.otel_dropped_traces.is_none());
+            assert!(!render(&engine).contains("signal=\"traces\""));
+            // A long delay keeps the exporter from draining while the ring overflows.
+            let (cfg, settings) = traces_cfg(&c.url(), 60_000);
+            assert!(engine.start_traces_exporter_with(cfg, settings, fast_opts()));
+            let rec = tracer_of(&engine).expect("tracer");
+            let shared = engine
+                .state
+                .lock()
+                .unwrap()
+                .metrics
+                .otel_dropped_traces
+                .clone()
+                .expect("created when the traces exporter starts");
+            assert!(Arc::ptr_eq(&shared, &rec.dropped_counter()));
+            assert!(engine.state.lock().unwrap().metrics.otel_dropped.is_none());
+            let before = render(&engine);
+            assert!(before.contains("postoffice_otel_dropped_total{signal=\"traces\"} 0.0\n"));
+            assert!(!before.contains("signal=\"metrics\""));
+            for _ in 0..5000 {
+                record(&rec, "overflow");
+            }
+            assert!(rec.dropped() >= 1);
+            let text = render(&engine);
+            assert!(!text.contains("signal=\"traces\"} 0.0\n"), "{text}");
+            let want = format!("signal=\"traces\"}} {}.0\n", rec.dropped());
+            assert!(text.contains(&want), "{want} in {text}");
+            engine.stop_otlp_exporter();
+            assert!(render(&engine).contains("signal=\"traces\""), "kept after stop");
+        }
+
+        #[test]
+        fn a_metrics_only_start_never_creates_the_traces_counter() {
+            let c = FakeCollector::start();
+            let mut engine = Engine::new(100);
+            assert!(engine.start_otlp_exporter_with(cfg_for(&c.url(), 1000), fast_opts()));
+            assert!(engine.state.lock().unwrap().metrics.otel_dropped_traces.is_none());
+            assert!(!render(&engine).contains("signal=\"traces\""));
+            engine.stop_otlp_exporter();
+        }
+
         #[test]
         fn metrics_and_traces_start_independently_and_both_deliver() {
             let m = FakeCollector::start();

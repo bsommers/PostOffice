@@ -319,6 +319,10 @@ pub struct MetricsRegistry {
     /// `postoffice_otel_dropped_total{signal="metrics"}`; `None` (family not rendered) until
     /// the OTLP exporter has been started, and kept after it stops (matches Python).
     pub otel_dropped: Option<Arc<AtomicU64>>,
+    /// `postoffice_otel_dropped_total{signal="traces"}`: the same counter the span recorder
+    /// increments for ring evictions and the traces worker for queue drops. `None` until the
+    /// traces exporter has been started, and kept after it stops.
+    pub otel_dropped_traces: Option<Arc<AtomicU64>>,
 }
 
 impl MetricsRegistry {
@@ -340,6 +344,7 @@ impl MetricsRegistry {
             sender_events: BTreeMap::new(),
             control_events: BTreeMap::new(),
             otel_dropped: None,
+            otel_dropped_traces: None,
         }
     }
 
@@ -347,6 +352,14 @@ impl MetricsRegistry {
     pub fn ensure_otel_dropped(&mut self) -> Arc<AtomicU64> {
         Arc::clone(
             self.otel_dropped
+                .get_or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
+    }
+
+    /// Returns the shared traces drop counter, creating it on first use.
+    pub fn ensure_otel_dropped_traces(&mut self) -> Arc<AtomicU64> {
+        Arc::clone(
+            self.otel_dropped_traces
                 .get_or_insert_with(|| Arc::new(AtomicU64::new(0))),
         )
     }
@@ -545,11 +558,19 @@ impl MetricsRegistry {
             ));
         }
 
-        if let Some(dropped) = &self.otel_dropped {
-            out.push_str("# HELP postoffice_otel_dropped_total Telemetry export batches dropped before delivery, by signal\n");
+        if self.otel_dropped.is_some() || self.otel_dropped_traces.is_some() {
+            out.push_str("# HELP postoffice_otel_dropped_total Telemetry export items (batches or spans) dropped before delivery, by signal\n");
             out.push_str("# TYPE postoffice_otel_dropped_total counter\n");
+        }
+        if let Some(dropped) = &self.otel_dropped {
             out.push_str(&format!(
                 "postoffice_otel_dropped_total{{signal=\"metrics\"}} {}.0\n",
+                dropped.load(Ordering::Relaxed)
+            ));
+        }
+        if let Some(dropped) = &self.otel_dropped_traces {
+            out.push_str(&format!(
+                "postoffice_otel_dropped_total{{signal=\"traces\"}} {}.0\n",
                 dropped.load(Ordering::Relaxed)
             ));
         }
@@ -2271,7 +2292,13 @@ impl Engine {
         }
         self.clear_tracer();
         self.traces = None;
-        let recorder = TraceRecorder::new(settings.ratio, Arc::new(AtomicU64::new(0)));
+        // The recorder counts ring evictions and the worker counts queue drops into the one
+        // counter the Prometheus text and the OTLP metrics payload report.
+        let dropped = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.metrics.ensure_otel_dropped_traces()
+        };
+        let recorder = TraceRecorder::new(settings.ratio, dropped);
         match ExporterHandle::start_traces(cfg, opts, Arc::clone(&recorder)) {
             Ok(handle) => {
                 self.traces = Some(handle);
@@ -2465,6 +2492,66 @@ mod tests {
         let text = m.render_prometheus();
         assert!(text.contains("# TYPE postoffice_sender_events_total counter\n"));
         assert!(!text.contains("postoffice_sender_events_total{"));
+    }
+
+    // Same text as src/postoffice/metrics.py, split so the literal exists once in this file.
+    const DROPPED_HELP: &str = concat!(
+        "# HELP postoffice_otel_dropped_total Telemetry export items (batches",
+        " or spans) dropped before delivery, by signal\n"
+    );
+
+    #[test]
+    fn dropped_family_is_absent_before_any_exporter_starts() {
+        let m = MetricsRegistry::new(100);
+        assert!(!m.render_prometheus().contains("postoffice_otel_dropped"));
+    }
+
+    #[test]
+    fn metrics_only_dropped_family_has_the_items_help_and_one_sample() {
+        let mut m = MetricsRegistry::new(100);
+        m.ensure_otel_dropped();
+        let text = m.render_prometheus();
+        assert!(text.contains(DROPPED_HELP));
+        assert!(text.contains("# TYPE postoffice_otel_dropped_total counter\n"));
+        assert!(text.contains("postoffice_otel_dropped_total{signal=\"metrics\"} 0.0\n"));
+        assert!(!text.contains("signal=\"traces\""));
+    }
+
+    #[test]
+    fn traces_sample_follows_the_metrics_sample_under_one_header() {
+        let mut m = MetricsRegistry::new(100);
+        m.ensure_otel_dropped();
+        let t = m.ensure_otel_dropped_traces();
+        t.fetch_add(3, Ordering::Relaxed);
+        let text = m.render_prometheus();
+        assert_eq!(text.matches("# HELP postoffice_otel_dropped_total").count(), 1);
+        assert_eq!(text.matches("# TYPE postoffice_otel_dropped_total").count(), 1);
+        let a = text
+            .find("postoffice_otel_dropped_total{signal=\"metrics\"} 0.0\n")
+            .expect("metrics sample");
+        let b = text
+            .find("postoffice_otel_dropped_total{signal=\"traces\"} 3.0\n")
+            .expect("traces sample");
+        assert!(a < b);
+        assert!(text.find(DROPPED_HELP).unwrap() < a);
+    }
+
+    #[test]
+    fn a_traces_only_configuration_renders_only_the_traces_sample() {
+        let mut m = MetricsRegistry::new(100);
+        m.ensure_otel_dropped_traces();
+        let text = m.render_prometheus();
+        assert!(text.contains(DROPPED_HELP));
+        assert!(text.contains("postoffice_otel_dropped_total{signal=\"traces\"} 0.0\n"));
+        assert!(!text.contains("signal=\"metrics\""));
+    }
+
+    #[test]
+    fn ensure_otel_dropped_traces_returns_the_same_counter_every_time() {
+        let mut m = MetricsRegistry::new(100);
+        let a = m.ensure_otel_dropped_traces();
+        let b = m.ensure_otel_dropped_traces();
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     fn bucket_line(sb: &str, le: &str, v: &str) -> String {
