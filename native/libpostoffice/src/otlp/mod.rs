@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod encode;
+pub mod trace;
 pub mod transport;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
