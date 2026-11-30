@@ -7,6 +7,7 @@ from typing import Dict, Any, List, Optional, Callable
 from postoffice.trie import TopicTrie
 from postoffice.ingress import Action, Firewall, InflightLimiter, MessageContext, RetryTracker
 from postoffice.metrics import MetricsManager
+from postoffice.otel.tracing import messaging_system
 from postoffice.dlq import BudgetedDlq, dlq_fingerprint, format_dlq_payload
 from postoffice.filtering import evaluate_filter, validate_filter_spec
 from postoffice.resiliency import CircuitBreaker, CircuitBreakerOpenError
@@ -154,6 +155,8 @@ class Router:
         # Mixed-fleet canary routing controls (Phase 4)
         self.worker_engine: str = os.environ.get("POSTOFFICE_WORKER_ENGINE", "python")
         self.native_percentage: int = int(os.environ.get("POSTOFFICE_NATIVE_PERCENTAGE", "0"))
+        # Distributed tracing (Phase 12): set by PostOffice only when the traces exporter runs
+        self.tracer = None  # Optional[postoffice.otel.tracing.Tracer]
 
     def set_worker_engine(self, engine: str) -> None:
         """Sets the worker engine identity ('python', 'native', or 'all') used for route filtering."""
@@ -589,6 +592,32 @@ class Router:
         nack_fn: Optional[Callable[..., None]] = None,
         **source_kwargs
     ):
+        carrier = source_kwargs.pop("trace_headers", None)
+        tr = self.tracer
+        if tr is None:
+            return self._route_core(None, source_client, source_topic, message, ack_fn, nack_fn, source_kwargs)
+        scope = tr.start_ingress(
+            source_client,
+            messaging_system(getattr(self.clients.get(source_client), "protocol_name", None)),
+            source_topic,
+            len(message),
+            carrier,
+        )
+        try:
+            return self._route_core(scope, source_client, source_topic, message, ack_fn, nack_fn, source_kwargs)
+        finally:
+            scope.finish()
+
+    def _route_core(
+        self,
+        scope: Optional[Any],
+        source_client: str,
+        source_topic: str,
+        message: bytes,
+        ack_fn: Optional[Callable[[], None]],
+        nack_fn: Optional[Callable[..., None]],
+        source_kwargs: Dict[str, Any],
+    ):
         start_time = time.perf_counter()
 
         # Allow ack_fn and nack_fn to be passed via kwargs if needed
@@ -608,6 +637,9 @@ class Router:
             if verdict.action != Action.ALLOW:
                 self._apply_ingress_verdict(source_client, verdict, ack_fn, nack_fn, start_time)
                 return
+
+        if scope is not None:
+            scope.begin_route()
 
         # Find all matching routes in O(k) time via TopicTrie
         client_trie = self.client_tries.get(source_client)
@@ -824,6 +856,19 @@ class Router:
                     publish_kwargs["on_confirm"] = _wrapped_confirm
                     publish_kwargs["on_error"] = _wrapped_error
 
+                egress = None
+                if scope is not None:
+                    egress = scope.start_egress(
+                        f"{source_client}:{source_topic}->{target_client}:{target_topic}",
+                        target_client,
+                        messaging_system(getattr(target_obj, "protocol_name", None)),
+                        target_topic,
+                        len(out_message),
+                    )
+                    publish_kwargs["trace_headers"] = egress.headers
+                    publish_kwargs["on_confirm"] = egress.wrap_confirm(publish_kwargs.get("on_confirm"))
+                    publish_kwargs["on_error"] = egress.wrap_error(publish_kwargs.get("on_error"))
+
                 logger.debug(f"Routing to {target_client} on {target_topic} (publish args: {sorted(publish_kwargs)})")
                 try:
                     target_obj.publish(target_topic, out_message, **publish_kwargs)
@@ -832,6 +877,8 @@ class Router:
                     else:
                         self.metrics.record_routed(source_client, target_client, status="error")
                 except Exception as e:
+                    if egress is not None:
+                        egress.fail("publish_failure")
                     logger.error(f"Error publishing to {target_client}: {e}")
                     self.metrics.record_routed(source_client, target_client, status="error")
                     self.metrics.record_error(source_client, "publish_failure")
