@@ -608,6 +608,58 @@ class Router:
         finally:
             scope.finish()
 
+    def _begin_egress(
+        self,
+        scope: Any,
+        source_client: str,
+        source_topic: str,
+        target_client: str,
+        target_topic: str,
+        target_obj: Any,
+        size: int,
+        publish_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Any]:
+        """Starts one egress span; with ``publish_kwargs`` also sets ``trace_headers`` and wraps the callbacks.
+
+        Called after every other callback wrapper is in place (the circuit-breaker fallback inspects the
+        original ``on_error``). Never raises: a tracer failure leaves routing untouched.
+        """
+        try:
+            egress = scope.start_egress(
+                f"{source_client}:{source_topic}->{target_client}:{target_topic}",
+                target_client,
+                messaging_system(getattr(target_obj, "protocol_name", None)),
+                target_topic,
+                size,
+            )
+            if publish_kwargs is not None:
+                if egress.headers:
+                    publish_kwargs["trace_headers"] = egress.headers
+                publish_kwargs["on_confirm"] = egress.wrap_confirm(publish_kwargs.get("on_confirm"))
+                publish_kwargs["on_error"] = egress.wrap_error(publish_kwargs.get("on_error"))
+            return egress
+        except Exception:
+            logger.debug("Trace egress setup failed", exc_info=True)
+            return None
+
+    def _fail_egress(
+        self,
+        scope: Any,
+        source_client: str,
+        source_topic: str,
+        target_client: str,
+        target_topic: str,
+        size: int,
+        reason: str,
+    ) -> None:
+        """Starts and immediately ends an egress span with an error reason (no publish happens)."""
+        egress = self._begin_egress(
+            scope, source_client, source_topic, target_client, target_topic,
+            self.clients.get(target_client), size,
+        )
+        if egress is not None:
+            egress.fail(reason)
+
     def _route_core(
         self,
         scope: Optional[Any],
@@ -635,6 +687,8 @@ class Router:
                 MessageContext(source_client, source_topic, len(message), message)
             )
             if verdict.action != Action.ALLOW:
+                if scope is not None:
+                    scope.block(verdict.action.value)
                 self._apply_ingress_verdict(source_client, verdict, ack_fn, nack_fn, start_time)
                 return
 
@@ -662,11 +716,15 @@ class Router:
                 ack_fn=ack_fn,
                 nack_fn=nack_fn
             ):
+                if scope is not None:
+                    scope.mark("unroutable", True)
                 return
             if policy == "drop":
                 if ack_fn:
                     ack_fn()
                 self.metrics.record_error(source_client, "unroutable_dropped")
+                if scope is not None:
+                    scope.mark("unroutable_dropped", True)
             elif nack_fn:
                 # requeue=False: an unroutable message fails identically on redelivery.
                 try:
@@ -674,9 +732,13 @@ class Router:
                 except TypeError:
                     nack_fn()
                 self.metrics.record_error(source_client, "unroutable_nacked")
+                if scope is not None:
+                    scope.mark("unroutable_nacked", True)
             else:
                 # Source cannot be pushed back (e.g. MQTT): the message is shed, but counted.
                 self.metrics.record_error(source_client, "unroutable_dropped")
+                if scope is not None:
+                    scope.mark("unroutable_dropped", True)
             return
 
         matching_routes = [
@@ -689,6 +751,8 @@ class Router:
             if ack_fn:
                 ack_fn()
             self.metrics.record_duration(source_client, time.perf_counter() - start_time)
+            if scope is not None:
+                scope.mark("filtered", False)
             return
 
         def _handle_dlq_on_error(exc: Optional[Exception], failed_route: Optional[Dict[str, Any]]) -> bool:
@@ -718,6 +782,7 @@ class Router:
         for route_config in matching_routes:
             target_client = route_config["target_client"]
             target_topic = route_config["target_topic"]
+            egress = None  # at most one egress span per target, created lazily by the first branch that needs it
 
             # Exclude internal routing, DLQ, and schema metadata to pass clean **kwargs to publish
             excluded_keys = (
@@ -765,6 +830,11 @@ class Router:
                     logger.error(f"Schema transformation failed for {source_client}/{source_topic} -> {target_client}/{target_topic}: {err}")
                     self.metrics.record_error(source_client, "schema_validation_error")
                     self.metrics.record_routed(source_client, target_client, status="error")
+                    if scope is not None:
+                        self._fail_egress(
+                            scope, source_client, source_topic, target_client, target_topic,
+                            len(message), "schema_validation_error",
+                        )
                     if coordinator:
                         coordinator.on_error(err, route_config)
                     else:
@@ -792,6 +862,12 @@ class Router:
 
                 if breaker is not None and not breaker.allow_request():
                     self.metrics.record_error(source_client, "circuit_open")
+                    if scope is not None:
+                        # Wrappers go on last so the original callbacks are what the tracer wraps.
+                        egress = self._begin_egress(
+                            scope, source_client, source_topic, target_client, target_topic,
+                            target_obj, len(out_message), publish_kwargs,
+                        )
                     # Attempt ring-buffer failover before dropping to DLQ
                     if hasattr(target_obj, "buffer_publish") and target_obj.buffer_publish(
                         target_topic,
@@ -805,6 +881,8 @@ class Router:
 
                     exc = CircuitBreakerOpenError(f"Circuit breaker is OPEN for target broker '{target_client}'")
                     self.metrics.record_routed(source_client, target_client, status="error")
+                    if egress is not None:
+                        egress.fail("circuit_open")
                     if coordinator:
                         coordinator.on_error(exc, route_config)
                     else:
@@ -856,18 +934,11 @@ class Router:
                     publish_kwargs["on_confirm"] = _wrapped_confirm
                     publish_kwargs["on_error"] = _wrapped_error
 
-                egress = None
                 if scope is not None:
-                    egress = scope.start_egress(
-                        f"{source_client}:{source_topic}->{target_client}:{target_topic}",
-                        target_client,
-                        messaging_system(getattr(target_obj, "protocol_name", None)),
-                        target_topic,
-                        len(out_message),
+                    egress = self._begin_egress(
+                        scope, source_client, source_topic, target_client, target_topic,
+                        target_obj, len(out_message), publish_kwargs,
                     )
-                    publish_kwargs["trace_headers"] = egress.headers
-                    publish_kwargs["on_confirm"] = egress.wrap_confirm(publish_kwargs.get("on_confirm"))
-                    publish_kwargs["on_error"] = egress.wrap_error(publish_kwargs.get("on_error"))
 
                 logger.debug(f"Routing to {target_client} on {target_topic} (publish args: {sorted(publish_kwargs)})")
                 try:
@@ -898,6 +969,11 @@ class Router:
             else:
                 logger.warning(f"Target client {target_client} not registered")
                 self.metrics.record_error(source_client, "unregistered_target")
+                if scope is not None:
+                    self._fail_egress(
+                        scope, source_client, source_topic, target_client, target_topic,
+                        len(out_message), "unregistered_target",
+                    )
                 exc = RuntimeError(f"Target client {target_client} not registered")
                 if coordinator:
                     coordinator.on_error(exc, route_config)
