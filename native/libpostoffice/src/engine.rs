@@ -2472,3 +2472,6 @@ mod tests {
             .contains("postoffice_inflight_messages{source_broker=\"a\"} 0.0\n"));
     }
 }
+
+#[cfg(test)]
+mod route_trace_tests;
