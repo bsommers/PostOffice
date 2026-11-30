@@ -11,6 +11,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from postoffice.base_client import BaseClient
+from postoffice.otel.tracing import active_tracer, carrier_from_mapping
 from postoffice.registry import ClientRegistry
 from postoffice.security import SecurityConfig, ensure_security_config
 
@@ -86,11 +87,17 @@ def read_ws_frame(sock: socket.socket) -> Tuple[int, bytes, bool]:
     return opcode, payload, masked
 
 
-def encode_ws_envelope(topic: str, message: bytes) -> bytes:
+def encode_ws_envelope(topic: str, message: bytes, trace_headers: Optional[Dict[str, Any]] = None) -> bytes:
     doc = {
         "topic": topic,
         "payload_b64": base64.b64encode(message).decode("ascii"),
     }
+    if isinstance(trace_headers, dict):
+        # W3C context rides as top-level string fields; json.dumps escapes control characters.
+        for key in ("traceparent", "tracestate"):
+            value = trace_headers.get(key)
+            if isinstance(value, str):
+                doc[key] = value
     return json.dumps(doc).encode("utf-8")
 
 
@@ -117,6 +124,42 @@ def decode_ws_envelope(raw: bytes) -> Tuple[str, bytes]:
         topic, rest = text.split(":", 1)
         return (topic, rest.encode("utf-8"))
     return ("default", raw)
+
+
+def decode_ws_envelope_with_trace(raw: bytes) -> Tuple[str, bytes, Optional[Dict[str, str]]]:
+    """
+    Like ``decode_ws_envelope`` but also returns the W3C trace carrier of a JSON envelope
+    (string fields ``traceparent`` and ``tracestate``), or ``None``. Topic and payload decoding is
+    identical; ``topic:payload`` text, raw bytes and unparseable envelopes carry no context.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ("default", raw, None)
+
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict) and "topic" in doc:
+                topic = str(doc["topic"])
+                payload: Optional[bytes] = None
+                if "payload_b64" in doc:
+                    payload = base64.b64decode(doc["payload_b64"])
+                elif "payload" in doc:
+                    val = doc["payload"]
+                    payload = val.encode("utf-8") if isinstance(val, str) else bytes(val)
+                if payload is not None:
+                    carrier = carrier_from_mapping(
+                        {k: doc[k] for k in ("traceparent", "tracestate") if k in doc}
+                    )
+                    return (topic, payload, carrier)
+        except Exception:
+            pass
+
+    if ":" in text:
+        topic, rest = text.split(":", 1)
+        return (topic, rest.encode("utf-8"), None)
+    return ("default", raw, None)
 
 
 class WebSocketServer:
@@ -419,9 +462,16 @@ class WebSocketClient(BaseClient):
                     break
                 continue
             if opcode in (OPCODE_TEXT, OPCODE_BINARY):
-                topic, msg_bytes = decode_ws_envelope(payload)
+                carrier = None
+                if active_tracer(self.router) is not None:
+                    topic, msg_bytes, carrier = decode_ws_envelope_with_trace(payload)
+                else:
+                    topic, msg_bytes = decode_ws_envelope(payload)
                 try:
-                    self.on_message(topic, msg_bytes)
+                    if carrier is not None:
+                        self.on_message(topic, msg_bytes, trace_headers=carrier)
+                    else:
+                        self.on_message(topic, msg_bytes)
                 except Exception as exc:
                     logger.error(f"{self.name}: Error routing WebSocket message on {topic}: {exc}")
 
@@ -467,7 +517,7 @@ class WebSocketClient(BaseClient):
             return
 
         payload = message if isinstance(message, (bytes, bytearray)) else str(message).encode("utf-8")
-        envelope = encode_ws_envelope(topic, bytes(payload))
+        envelope = encode_ws_envelope(topic, bytes(payload), kwargs.get("trace_headers"))
         frame = encode_ws_frame(envelope, opcode=OPCODE_TEXT, mask=True)
         try:
             with self._write_lock:

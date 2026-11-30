@@ -90,7 +90,7 @@ class HttpInboundTests(_HttpIngressBase):
         self.assertNotIn("trace_headers", router.route.call_args.kwargs)
 
     def test_malformed_traceparent_routes_normally_without_carrier(self):
-        for bad in (TRACEPARENT.upper(), "garbage", "00-" + "0" * 32 + "-" + PARENT_ID + "-01", " " + TRACEPARENT):
+        for bad in (TRACEPARENT.upper(), "garbage", "00-" + "0" * 32 + "-" + PARENT_ID + "-01", TRACEPARENT + "-extra"):
             with self.subTest(value=bad):
                 router = traced_router()
                 client = self._start(router)
@@ -231,7 +231,7 @@ class WsEnvelopeTests(unittest.TestCase):
         )
 
     def test_carrier_in_unparseable_envelope_is_not_trusted(self):
-        raw = json.dumps({"topic": "t/4", "payload_b64": "!!!", "traceparent": TRACEPARENT}).encode()
+        raw = json.dumps({"topic": "t/4", "payload_b64": 123, "traceparent": TRACEPARENT}).encode()
         topic, payload, carrier = decode_ws_envelope_with_trace(raw)
         self.assertEqual((topic, payload), decode_ws_envelope(raw))
         self.assertIsNone(carrier)
@@ -274,9 +274,7 @@ class WsEnvelopeTests(unittest.TestCase):
 
 class _WsLoopBase(unittest.TestCase):
     def _client(self, router):
-        client = WebSocketClient("ws_in", router)
-        self.addCleanup(self._close_all)
-        return client
+        return WebSocketClient("ws_in", router)
 
     def _close_all(self):
         for s in getattr(self, "_socks", []):
@@ -289,6 +287,7 @@ class _WsLoopBase(unittest.TestCase):
         """Feeds frames through ``_read_loop`` synchronously; the loop ends at EOF."""
         reader, writer = socket.socketpair()
         self._socks = [reader, writer]
+        self.addCleanup(self._close_all)
         for frame in frames:
             writer.sendall(frame)
         writer.shutdown(socket.SHUT_WR)

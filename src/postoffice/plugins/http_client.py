@@ -10,10 +10,16 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from postoffice.base_client import BaseClient
+from postoffice.otel.tracing import active_tracer, carrier_from_pairs
 from postoffice.registry import ClientRegistry
 from postoffice.security import SecurityConfig, ensure_security_config
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_header_value(value: Any) -> bool:
+    """True for printable ASCII only: a CR, LF or other control character must never reach a header."""
+    return isinstance(value, str) and all(0x20 <= ord(c) <= 0x7E for c in value)
 
 
 @ClientRegistry.register("http")
@@ -127,8 +133,18 @@ class HttpClient(BaseClient):
                     def nack_fn(requeue: bool = False):
                         outcome["nacked"] = True
 
+                    extra: Dict[str, Any] = {}
+                    if active_tracer(client_ref.router) is not None:
+                        # Header values are untrusted; the strict helper returns None when unusable.
+                        try:
+                            carrier = carrier_from_pairs(self.headers.items())
+                        except Exception:
+                            carrier = None
+                        if carrier is not None:
+                            extra["trace_headers"] = carrier
+
                     try:
-                        client_ref.on_message(topic, body, ack_fn=ack_fn, nack_fn=nack_fn)
+                        client_ref.on_message(topic, body, ack_fn=ack_fn, nack_fn=nack_fn, **extra)
                     except Exception as exc:
                         logger.error(f"{client_ref.name}: Error routing HTTP ingress on {topic}: {exc}")
                         self._send_json(503, {"error": "routing_error"})
@@ -213,6 +229,14 @@ class HttpClient(BaseClient):
         auth_val = self._outbound_auth_header()
         if auth_val:
             headers["Authorization"] = auth_val
+
+        trace_headers = kwargs.get("trace_headers")
+        if isinstance(trace_headers, dict):
+            # Lowercase logical names; urllib capitalizes them on the wire and HTTP names are case-insensitive.
+            for key in ("traceparent", "tracestate"):
+                value = trace_headers.get(key)
+                if _safe_header_value(value):
+                    headers[key] = value
 
         payload = message if isinstance(message, (bytes, bytearray)) else str(message).encode("utf-8")
         req = urllib.request.Request(target_url, data=bytes(payload), headers=headers, method="POST")
