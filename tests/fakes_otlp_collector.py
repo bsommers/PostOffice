@@ -173,3 +173,33 @@ class FakeOtlpCollector:
 
     def wait_for_requests(self, count: int, timeout: float = 5.0) -> bool:
         return wait_until(lambda: len(self.requests) >= count, timeout)
+
+
+# -- OTLP trace helpers (Phase 12): import these instead of re-parsing OTLP JSON in each test -----
+def flatten_spans(requests) -> List[Dict[str, Any]]:
+    """Every span of every ``/v1/traces`` request, in arrival order."""
+    spans: List[Dict[str, Any]] = []
+    for req in requests:
+        if req.path != "/v1/traces" or not isinstance(req.json, dict):
+            continue
+        for rs in req.json.get("resourceSpans", []):
+            for ss in rs.get("scopeSpans", []):
+                spans.extend(ss.get("spans", []))
+    return spans
+
+
+def find_span(spans, name: str) -> Optional[Dict[str, Any]]:
+    """First span called ``name`` or ``None``."""
+    for span in spans:
+        if span.get("name") == name:
+            return span
+    return None
+
+
+def span_attr_map(span: Dict[str, Any]) -> Dict[str, Any]:
+    """``{key: stringValue | intValue}`` for a span's attributes (intValue stays the decimal string)."""
+    out: Dict[str, Any] = {}
+    for kv in span.get("attributes", []):
+        value = kv["value"]
+        out[kv["key"]] = value.get("stringValue", value.get("intValue"))
+    return out

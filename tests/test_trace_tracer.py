@@ -13,7 +13,13 @@ from unittest import mock
 from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(__file__))
-from fakes_otlp_collector import FakeOtlpCollector, wait_until  # noqa: E402
+from fakes_otlp_collector import (  # noqa: E402
+    FakeOtlpCollector,
+    find_span,
+    flatten_spans,
+    span_attr_map,
+    wait_until,
+)
 
 from postoffice.metrics import MetricsManager  # noqa: E402
 from postoffice.otel.config import OtelConfig  # noqa: E402
@@ -26,32 +32,6 @@ TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT_ID = "00f067aa0ba902b7"
 TRACEPARENT = f"00-{TRACE_ID}-{PARENT_ID}-01"
 PAYLOAD = b'{"card":"4111-1111-1111-1111","note":"classified-payload"}'
-
-
-def flatten_spans(requests):
-    spans = []
-    for req in requests:
-        if req.path != "/v1/traces" or not isinstance(req.json, dict):
-            continue
-        for rs in req.json.get("resourceSpans", []):
-            for ss in rs.get("scopeSpans", []):
-                spans.extend(ss.get("spans", []))
-    return spans
-
-
-def find_span(spans, name):
-    for span in spans:
-        if span.get("name") == name:
-            return span
-    return None
-
-
-def span_attr_map(span):
-    out = {}
-    for kv in span.get("attributes", []):
-        value = kv["value"]
-        out[kv["key"]] = value.get("stringValue", value.get("intValue"))
-    return out
 
 
 def _kafka_message(headers):

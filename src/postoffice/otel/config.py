@@ -7,6 +7,7 @@ or URL userinfo.
 """
 
 import logging
+import math
 import os
 import re
 import urllib.parse
@@ -18,6 +19,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_INTERVAL_MS = 60000
 DEFAULT_TIMEOUT_S = 5.0
 DEFAULT_SERVICE_NAME = "postoffice"
+DEFAULT_FLUSH_INTERVAL_MS = 5000
+SAMPLER_RATIO_NAMES = frozenset({"", "traceidratio", "parentbased_traceidratio"})
+SAMPLER_ALWAYS_ON = frozenset({"always_on", "parentbased_always_on"})
+SAMPLER_ALWAYS_OFF = frozenset({"always_off", "parentbased_always_off"})
 MAX_KV_ENTRIES = 64
 MAX_KV_LEN = 4096
 RESERVED_HEADERS = frozenset({"content-type", "content-length", "host", "connection", "transfer-encoding"})
@@ -118,14 +123,41 @@ def _latin1(value: str) -> bool:
         return False
 
 
-def _resolve_endpoint(environ: Mapping[str, str]) -> str:
-    specific = _first_nonempty(environ, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+def _resolve_endpoint(environ: Mapping[str, str], signal: str = "metrics") -> str:
+    specific = _first_nonempty(environ, f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT")
     if specific:
         return specific
     base = _first_nonempty(environ, "OTEL_EXPORTER_OTLP_ENDPOINT")
     if base:
-        return base.rstrip("/") + "/v1/metrics"
+        return base.rstrip("/") + f"/v1/{signal}"
     return ""
+
+
+def _resolve_sampler_ratio(env: Mapping[str, str]) -> Optional[float]:
+    """Sampling ratio from ``OTEL_TRACES_SAMPLER[_ARG]``; ``None`` (fail closed) for an unknown sampler name.
+
+    Every supported sampler stays parent-based (the incoming traceparent decides first). An invalid
+    argument warns once and falls back to 1.0. Warnings never contain the offending value.
+    """
+    name = _first_nonempty(env, "OTEL_TRACES_SAMPLER").lower()
+    if name in SAMPLER_ALWAYS_ON:
+        return 1.0
+    if name in SAMPLER_ALWAYS_OFF:
+        return 0.0
+    if name not in SAMPLER_RATIO_NAMES:
+        logger.warning("OTLP trace export disabled: OTEL_TRACES_SAMPLER is not a supported sampler")
+        return None
+    raw = _first_nonempty(env, "OTEL_TRACES_SAMPLER_ARG")
+    if not raw:
+        return 1.0
+    try:
+        ratio = float(raw)
+    except ValueError:
+        ratio = math.nan
+    if not math.isfinite(ratio) or ratio < 0.0 or ratio > 1.0:
+        logger.warning("OTEL_TRACES_SAMPLER_ARG must be a number in [0, 1]; using 1.0")
+        return 1.0
+    return ratio
 
 
 def _merge_headers(generic: Dict[str, str], specific: Dict[str, str]) -> Dict[str, str]:
@@ -142,18 +174,29 @@ class OtelConfig:
     resource_attributes: Dict[str, str] = field(default_factory=dict)
     interval_ms: int = DEFAULT_INTERVAL_MS
     timeout_s: float = DEFAULT_TIMEOUT_S
+    sampler_ratio: float = 1.0
+    flush_interval_ms: int = DEFAULT_FLUSH_INTERVAL_MS
 
     @classmethod
-    def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> Optional["OtelConfig"]:
-        """Builds a config from ``environ`` (default ``os.environ``); ``None`` means export is off."""
+    def from_env(
+        cls, environ: Optional[Mapping[str, str]] = None, signal: str = "metrics"
+    ) -> Optional["OtelConfig"]:
+        """Builds a config from ``environ`` (default ``os.environ``); ``None`` means export is off.
+
+        ``signal`` is ``"metrics"`` (default, Phase 10) or ``"traces"`` (Phase 12, 12-CONTRACT.md C5).
+        """
         try:
             env = os.environ if environ is None else environ
+            is_traces = signal == "traces"
 
             if _first_nonempty(env, "OTEL_SDK_DISABLED").lower() == "true":
                 logger.debug("OTLP export disabled by OTEL_SDK_DISABLED")
                 return None
+            if is_traces and _first_nonempty(env, "OTEL_TRACES_EXPORTER").lower() == "none":
+                logger.debug("OTLP trace export disabled by OTEL_TRACES_EXPORTER")
+                return None
 
-            endpoint = _resolve_endpoint(env)
+            endpoint = _resolve_endpoint(env, "traces" if is_traces else "metrics")
             if not endpoint:
                 logger.debug("OTLP export not configured")
                 return None
@@ -179,7 +222,7 @@ class OtelConfig:
                 return None
 
             interval_ms = DEFAULT_INTERVAL_MS
-            raw_interval = _first_nonempty(env, "OTEL_METRIC_EXPORT_INTERVAL")
+            raw_interval = "" if is_traces else _first_nonempty(env, "OTEL_METRIC_EXPORT_INTERVAL")
             if raw_interval:
                 parsed_interval = _parse_positive_int(raw_interval)
                 if parsed_interval is None:
@@ -189,9 +232,8 @@ class OtelConfig:
                     return None
                 interval_ms = parsed_interval
 
-            protocol = _first_nonempty(
-                env, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL"
-            ).lower()
+            prefix = "OTEL_EXPORTER_OTLP_TRACES_" if is_traces else "OTEL_EXPORTER_OTLP_METRICS_"
+            protocol = _first_nonempty(env, prefix + "PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL").lower()
             if protocol == "grpc":
                 logger.warning("OTLP export disabled: grpc protocol is not supported (use http/json)")
                 return None
@@ -199,7 +241,7 @@ class OtelConfig:
                 logger.warning("OTLP protocol is not recognized; sending OTLP/HTTP JSON")
 
             timeout_s = DEFAULT_TIMEOUT_S
-            raw_timeout = _first_nonempty(env, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT")
+            raw_timeout = _first_nonempty(env, prefix + "TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT")
             if raw_timeout:
                 parsed_timeout = _parse_positive_int(raw_timeout)
                 if parsed_timeout is None:
@@ -211,8 +253,26 @@ class OtelConfig:
                     timeout_s = parsed_timeout / 1000.0
 
             generic_headers = _parse_kv_list(_first_nonempty(env, "OTEL_EXPORTER_OTLP_HEADERS"), "header")
-            metrics_headers = _parse_kv_list(_first_nonempty(env, "OTEL_EXPORTER_OTLP_METRICS_HEADERS"), "header")
-            headers = _merge_headers(generic_headers, metrics_headers)
+            signal_headers = _parse_kv_list(_first_nonempty(env, prefix + "HEADERS"), "header")
+            headers = _merge_headers(generic_headers, signal_headers)
+
+            sampler_ratio = 1.0
+            flush_interval_ms = DEFAULT_FLUSH_INTERVAL_MS
+            if is_traces:
+                resolved = _resolve_sampler_ratio(env)
+                if resolved is None:
+                    return None
+                sampler_ratio = resolved
+                raw_delay = _first_nonempty(env, "OTEL_BSP_SCHEDULE_DELAY")
+                if raw_delay:
+                    parsed_delay = _parse_positive_int(raw_delay)
+                    if parsed_delay is None:
+                        logger.warning(
+                            "OTEL_BSP_SCHEDULE_DELAY must be a positive integer (ms); using default %d ms",
+                            DEFAULT_FLUSH_INTERVAL_MS,
+                        )
+                    else:
+                        flush_interval_ms = parsed_delay
 
             resource_attributes = _parse_kv_list(
                 _first_nonempty(env, "OTEL_RESOURCE_ATTRIBUTES"), "resource attribute"
@@ -229,6 +289,8 @@ class OtelConfig:
                 resource_attributes=resource_attributes,
                 interval_ms=interval_ms,
                 timeout_s=timeout_s,
+                sampler_ratio=sampler_ratio,
+                flush_interval_ms=flush_interval_ms,
             )
         except Exception as exc:
             logger.warning("OTLP export disabled: configuration error (%s)", type(exc).__name__)

@@ -128,6 +128,14 @@ class TraceExporter:
         self._queue: Optional[pipeline.BoundedExportQueue] = None
         self._tracer = Tracer(self.submit, float(getattr(config, "sampler_ratio", 1.0)))
 
+    @classmethod
+    def from_env(cls, metrics_manager: Any, environ=None, **overrides) -> Optional["TraceExporter"]:
+        """``None`` unless ``OTEL_*`` enables traces (see ``OtelConfig.from_env(signal="traces")``)."""
+        config = OtelConfig.from_env(environ, signal="traces")
+        if config is None:
+            return None
+        return cls(config, metrics_manager, **overrides)
+
     @property
     def tracer(self) -> Tracer:
         return self._tracer
