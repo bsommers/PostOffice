@@ -633,6 +633,19 @@ impl TraceRecorder {
     }
 }
 
+/// Sampler settings parsed next to the traces exporter configuration (kept out of `OtlpConfig`,
+/// which derives `Eq`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TraceSettings {
+    pub ratio: f64,
+}
+
+impl Default for TraceSettings {
+    fn default() -> Self {
+        TraceSettings { ratio: 1.0 }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Per-message builder
 // ---------------------------------------------------------------------------------------------
@@ -803,6 +816,107 @@ impl Drop for MessageTrace {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OTLP/HTTP JSON encoder (C8)
+// ---------------------------------------------------------------------------------------------
+
+fn push_quoted(out: &mut String, s: &str) {
+    crate::json::write_escaped_str(out, s);
+}
+
+fn push_hex_field(out: &mut String, name: &str, bytes: &[u8]) {
+    out.push('"');
+    out.push_str(name);
+    out.push_str("\":\"");
+    push_hex(out, bytes);
+    out.push_str("\",");
+}
+
+fn push_nanos_field(out: &mut String, name: &str, v: u64) {
+    out.push('"');
+    out.push_str(name);
+    out.push_str("\":\"");
+    push_u64(out, v);
+    out.push_str("\",");
+}
+
+fn push_span(out: &mut String, s: &SpanData) {
+    out.push('{');
+    push_hex_field(out, "traceId", &s.trace_id);
+    push_hex_field(out, "spanId", &s.span_id);
+    if let Some(p) = &s.parent_id {
+        push_hex_field(out, "parentSpanId", p);
+    }
+    if let Some(ts) = &s.trace_state {
+        out.push_str("\"traceState\":");
+        push_quoted(out, ts);
+        out.push(',');
+    }
+    out.push_str("\"name\":");
+    push_quoted(out, s.name);
+    out.push_str(",\"kind\":");
+    push_u64(out, s.kind as u64);
+    out.push(',');
+    push_nanos_field(out, "startTimeUnixNano", s.start_ns);
+    push_nanos_field(out, "endTimeUnixNano", s.end_ns);
+    out.push_str("\"attributes\":[");
+    for (i, (k, v)) in s.attrs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"key\":");
+        push_quoted(out, k.as_str());
+        match v {
+            AttrValue::Str(text) => {
+                out.push_str(",\"value\":{\"stringValue\":");
+                push_quoted(out, text);
+            }
+            AttrValue::Int(n) => {
+                out.push_str(",\"value\":{\"intValue\":\"");
+                push_u64(out, *n);
+                out.push('"');
+            }
+        }
+        out.push_str("}}");
+    }
+    out.push_str("],\"status\":{\"code\":");
+    push_u64(out, s.status as u64);
+    out.push_str("}}");
+}
+
+/// Encodes an `ExportTraceServiceRequest` as compact JSON: one `resourceSpans` entry, one
+/// `scopeSpans` named `postoffice`, and the spans in input order (at most [`MAX_BATCH_SPANS`];
+/// callers chunk). `None` when there is nothing to send. Never panics.
+pub fn encode_trace_batch(
+    spans: &[SpanData],
+    resource_attributes: &[(String, String)],
+) -> Option<Vec<u8>> {
+    if spans.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(512 + spans.len() * 512);
+    out.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":[");
+    for (i, (k, v)) in resource_attributes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"key\":");
+        push_quoted(&mut out, k);
+        out.push_str(",\"value\":{\"stringValue\":");
+        push_quoted(&mut out, v);
+        out.push_str("}}");
+    }
+    out.push_str("]},\"scopeSpans\":[{\"scope\":{\"name\":\"postoffice\"},\"spans\":[");
+    for (i, s) in spans.iter().take(MAX_BATCH_SPANS).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_span(&mut out, s);
+    }
+    out.push_str("]}]}]}");
+    Some(out.into_bytes())
 }
 
 #[cfg(test)]

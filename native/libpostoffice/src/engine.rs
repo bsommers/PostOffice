@@ -12,7 +12,8 @@ use crate::codec::{dlq_fingerprint, CodecRegistry};
 use crate::firewall::{Action, Firewall, MessageContext, TokenBucket};
 use crate::governor::MemoryGovernor;
 use crate::json::{parse_json, scan_json, JsonValue};
-use crate::otlp::config::OtlpConfig;
+use crate::otlp::config::{print_warnings, OtlpConfig};
+use crate::otlp::trace::{TraceRecorder, TraceSettings};
 use crate::otlp::{ExporterHandle, OtlpOptions};
 use crate::signing::{escape_str_inner, extract_envelope, validate_action_json, HmacSigner};
 use crate::trie::TopicTrie;
@@ -589,6 +590,8 @@ pub struct EngineState {
     pub needs_resync: bool,
     pub worker_engine: String,
     pub native_percentage: u8,
+    /// Span recorder; `None` unless the traces exporter is running (tracing off by default).
+    pub tracer: Option<Arc<TraceRecorder>>,
 }
 
 pub fn canary_bucket(source_broker: &str, source_topic: &str, payload: &[u8]) -> u8 {
@@ -1091,6 +1094,7 @@ impl EngineState {
             needs_resync: false,
             worker_engine: "native".to_string(),
             native_percentage: 100,
+            tracer: None,
         }
     }
 
@@ -2029,6 +2033,7 @@ pub struct Engine {
     server_stop: Arc<AtomicBool>,
     server_thread: Option<JoinHandle<()>>,
     otlp: Option<ExporterHandle>,
+    traces: Option<ExporterHandle>,
 }
 
 impl Engine {
@@ -2038,19 +2043,69 @@ impl Engine {
             server_stop: Arc::new(AtomicBool::new(false)),
             server_thread: None,
             otlp: None,
+            traces: None,
         }
     }
 
-    /// Starts the native OTLP exporter when `OTEL_*` configuration enables it (idempotent).
-    /// No configuration means nothing is spawned. Returns whether an exporter is running.
+    /// Starts the native OTLP exporters (metrics and traces, independently) when `OTEL_*`
+    /// configuration enables them (idempotent). No configuration means nothing is spawned.
+    /// Returns whether any exporter is running.
     pub fn start_otlp_exporter(&mut self) -> bool {
-        if self.otlp_running() {
+        let lookup = |name: &str| std::env::var(name).ok();
+        self.start_otlp_exporters_with_lookup(&lookup, OtlpOptions::default())
+    }
+
+    /// Environment-matrix seam: both exporters decide from the same injectable lookup.
+    pub(crate) fn start_otlp_exporters_with_lookup(
+        &mut self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        opts: OtlpOptions,
+    ) -> bool {
+        if !self.otlp_running() {
+            let outcome = OtlpConfig::parse(lookup);
+            print_warnings(&outcome.warnings);
+            if let Some(cfg) = outcome.config {
+                self.start_otlp_exporter_with(cfg, opts.clone());
+            }
+        }
+        if !self.traces_running() {
+            let (outcome, settings) = OtlpConfig::parse_traces(lookup);
+            print_warnings(&outcome.warnings);
+            if let Some(cfg) = outcome.config {
+                self.start_traces_exporter_with(cfg, settings, opts);
+            }
+        }
+        self.otlp_running() || self.traces_running()
+    }
+
+    /// Starts the traces exporter and installs its recorder under a short lock (idempotent).
+    pub(crate) fn start_traces_exporter_with(
+        &mut self,
+        cfg: OtlpConfig,
+        settings: TraceSettings,
+        opts: OtlpOptions,
+    ) -> bool {
+        if self.traces_running() {
             return true;
         }
-        match OtlpConfig::from_env() {
-            Some(cfg) => self.start_otlp_exporter_with(cfg, OtlpOptions::default()),
-            None => false,
+        self.clear_tracer();
+        self.traces = None;
+        let recorder = TraceRecorder::new(settings.ratio, Arc::new(AtomicU64::new(0)));
+        match ExporterHandle::start_traces(cfg, opts, Arc::clone(&recorder)) {
+            Ok(handle) => {
+                self.traces = Some(handle);
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).tracer = Some(recorder);
+                true
+            }
+            Err(e) => {
+                eprintln!("postoffice: {e}");
+                false
+            }
         }
+    }
+
+    fn clear_tracer(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tracer = None;
     }
 
     pub(crate) fn start_otlp_exporter_with(&mut self, cfg: OtlpConfig, opts: OtlpOptions) -> bool {
@@ -2074,14 +2129,24 @@ impl Engine {
         }
     }
 
+    /// Stops both exporters and clears the recorder (idempotent).
     pub fn stop_otlp_exporter(&mut self) {
         if let Some(handle) = self.otlp.take() {
             handle.stop();
         }
+        if let Some(handle) = self.traces.take() {
+            self.clear_tracer();
+            handle.stop();
+        }
     }
 
+    /// Metrics exporter only; see [`Engine::traces_running`].
     pub fn otlp_running(&self) -> bool {
         self.otlp.as_ref().map_or(false, |h| h.is_running())
+    }
+
+    pub fn traces_running(&self) -> bool {
+        self.traces.as_ref().map_or(false, |h| h.is_running())
     }
 
     pub fn start_metrics_server(&mut self, addr: &str, port: u16) -> Result<u16, String> {

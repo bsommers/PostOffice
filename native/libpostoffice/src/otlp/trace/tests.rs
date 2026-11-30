@@ -682,3 +682,153 @@ fn concurrent_recording_stays_bounded() {
     // 4 threads * 200 messages * 3 spans, minus what stayed in the ring.
     assert_eq!(dropped.load(Ordering::Relaxed) as usize + r.ring_len(), 4 * 200 * 3);
 }
+
+// ---------------------------------------------------------------- OTLP trace encoder (C8)
+
+fn parsed(bytes: &[u8]) -> JsonValue {
+    parse_json(std::str::from_utf8(bytes).expect("utf-8")).expect("valid json")
+}
+
+fn span_list(root: &JsonValue) -> Vec<JsonValue> {
+    root.get("resourceSpans")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|rs| rs.get("scopeSpans"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|ss| ss.get("spans"))
+        .and_then(|v| v.as_array())
+        .expect("spans")
+        .to_vec()
+}
+
+fn resource() -> Vec<(String, String)> {
+    vec![
+        ("service.name".to_string(), "po".to_string()),
+        ("telemetry.sdk.language".to_string(), "rust".to_string()),
+    ]
+}
+
+fn attr_of<'a>(span: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    span.get("attributes")
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.iter().find(|e| e.get("key").and_then(|k| k.as_str()) == Some(key)))
+        .and_then(|e| e.get("value"))
+}
+
+#[test]
+fn encoder_returns_none_for_an_empty_slice() {
+    assert!(encode_trace_batch(&[], &resource()).is_none());
+}
+
+#[test]
+fn encoder_output_has_the_c8_shape() {
+    let (r, _) = rec();
+    let mut m = begin(&r, Some(TP), Some("congo=t61rcWkgMzE"));
+    m.begin_route();
+    let (h, _, _) = m.start_egress("src:a/b->t:x", "t", "amqp", "x", 5);
+    m.finish();
+    r.end_egress(h, false);
+    let spans = r.drain(10);
+    assert_eq!(spans.len(), 3);
+    let body = encode_trace_batch(&spans, &resource()).expect("payload");
+    let root = parsed(&body);
+
+    let resource_spans = root.get("resourceSpans").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(resource_spans.len(), 1);
+    let res = resource_spans[0]
+        .get("resource")
+        .and_then(|r| r.get("attributes"))
+        .and_then(|a| a.as_array())
+        .expect("resource attributes");
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].get("key").and_then(|k| k.as_str()), Some("service.name"));
+    assert_eq!(
+        res[0].get("value").and_then(|v| v.get("stringValue")).and_then(|v| v.as_str()),
+        Some("po")
+    );
+    let scope_spans = resource_spans[0].get("scopeSpans").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(scope_spans.len(), 1);
+    assert_eq!(
+        scope_spans[0].get("scope").and_then(|s| s.get("name")).and_then(|n| n.as_str()),
+        Some("postoffice")
+    );
+
+    let list = span_list(&root);
+    assert_eq!(list.len(), 3);
+    let order: Vec<String> = list.iter().map(|s| text(s, "name")).collect();
+    assert_eq!(order, vec!["route", "ingress", "egress"], "input order is kept");
+    for (s, d) in list.iter().zip(&spans) {
+        assert_eq!(text(s, "traceId"), TRACE_HEX);
+        assert_eq!(text(s, "spanId"), hex_string(&d.span_id));
+        assert_eq!(text(s, "spanId").len(), 16);
+        assert_eq!(s.get("kind").and_then(|k| k.as_i64()), Some(d.kind as i64));
+        for k in ["startTimeUnixNano", "endTimeUnixNano"] {
+            let v = text(s, k);
+            assert!(!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()), "{k}={v}");
+        }
+        assert_eq!(text(s, "startTimeUnixNano"), d.start_ns.to_string());
+        assert_eq!(text(s, "endTimeUnixNano"), d.end_ns.to_string());
+        assert_eq!(text(s, "traceState"), "congo=t61rcWkgMzE");
+        assert_eq!(
+            s.get("status").and_then(|st| st.get("code")).and_then(|c| c.as_i64()),
+            Some(d.status as i64)
+        );
+    }
+    let ingress = &list[1];
+    assert_eq!(text(ingress, "parentSpanId"), PARENT_HEX);
+    assert_eq!(text(&list[0], "parentSpanId"), text(ingress, "spanId"));
+    assert_eq!(text(&list[2], "parentSpanId"), text(&list[0], "spanId"));
+    let size = attr_of(ingress, "messaging.message.body.size").unwrap();
+    assert_eq!(size.get("intValue").and_then(|v| v.as_str()), Some("7"));
+    let sys = attr_of(&list[2], "messaging.system").unwrap();
+    assert_eq!(sys.get("stringValue").and_then(|v| v.as_str()), Some("rabbitmq"));
+    let reason = attr_of(&list[2], "postoffice.reason").unwrap();
+    assert_eq!(reason.get("stringValue").and_then(|v| v.as_str()), Some("publish_failure"));
+    assert_eq!(
+        list[2].get("status").and_then(|s| s.get("code")).and_then(|c| c.as_i64()),
+        Some(2)
+    );
+}
+
+#[test]
+fn roots_omit_parent_and_trace_state() {
+    let (r, _) = rec();
+    let mut m = begin(&r, None, Some("a=1"));
+    m.begin_route();
+    m.finish();
+    let spans = r.drain(10);
+    let root = parsed(&encode_trace_batch(&spans, &resource()).unwrap());
+    let list = span_list(&root);
+    let ingress = list.iter().find(|s| text(s, "name") == "ingress").unwrap();
+    assert!(ingress.get("parentSpanId").is_none());
+    assert!(ingress.get("traceState").is_none());
+    let route = list.iter().find(|s| text(s, "name") == "route").unwrap();
+    assert_eq!(text(route, "parentSpanId"), text(ingress, "spanId"));
+    assert!(route.get("traceState").is_none());
+}
+
+#[test]
+fn encoder_escapes_strings_and_caps_the_batch() {
+    let (r, _) = rec_with(1.0, 1024, 8);
+    let nasty = "a\"b\\c\nd\u{1}\u{e9}\u{1f600}";
+    let mut m = r.begin_message("s\"rc", "mqtt", nasty, 0, None, None);
+    m.finish();
+    let spans = r.drain(10);
+    let root =
+        parsed(&encode_trace_batch(&spans, &[("k\"".to_string(), "v\n".to_string())]).unwrap());
+    let list = span_list(&root);
+    let v = attr_of(&list[0], "messaging.destination.name").unwrap();
+    assert_eq!(v.get("stringValue").and_then(|v| v.as_str()), Some(nasty));
+    let z = attr_of(&list[0], "messaging.message.body.size").unwrap();
+    assert_eq!(z.get("intValue").and_then(|v| v.as_str()), Some("0"));
+
+    for i in 0..600 {
+        let mut m = r.begin_message("s", "mqtt", &format!("t{i}"), 1, None, None);
+        m.finish();
+    }
+    let many = r.drain(1024);
+    assert_eq!(many.len(), 600);
+    let root = parsed(&encode_trace_batch(&many, &resource()).unwrap());
+    assert_eq!(span_list(&root).len(), MAX_BATCH_SPANS);
+}
