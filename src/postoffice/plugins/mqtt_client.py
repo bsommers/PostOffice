@@ -1,6 +1,9 @@
 import ssl
 import paho.mqtt.client as mqtt
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.properties import Properties
 from postoffice.base_client import BaseClient
+from postoffice.otel.tracing import active_tracer, carrier_from_pairs
 from postoffice.registry import ClientRegistry
 from postoffice.security import SecurityConfig, ensure_security_config
 from typing import Optional, Callable, Union, Dict, Any
@@ -20,9 +23,17 @@ class MqttClient(BaseClient):
         host: str = "localhost",
         port: Optional[int] = None,
         security_config: Optional[Union[SecurityConfig, Dict[str, Any]]] = None,
+        mqtt_version: int = 4,
         **kwargs
     ):
+        # Declared (not left in **kwargs) so BaseClient cannot silently swallow a bad value.
+        # Exact-type check: bool is an int subclass and must not pass as 4/5.
+        if type(mqtt_version) is not int or mqtt_version not in (4, 5):
+            raise ValueError(
+                f"Invalid mqtt_version {mqtt_version!r}. Must be the integer 4 (MQTT 3.1.1) or 5 (MQTT 5)."
+            )
         super().__init__(name, router, **kwargs)
+        self.mqtt_version = mqtt_version
         self.host = host
         self.security = ensure_security_config(security_config)
         if port is None:
@@ -37,7 +48,12 @@ class MqttClient(BaseClient):
         self._init_paho_client()
 
     def _init_paho_client(self):
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=self.name)
+        if self.mqtt_version == 5:
+            self.client = mqtt.Client(
+                mqtt.CallbackAPIVersion.VERSION2, client_id=self.name, protocol=mqtt.MQTTv5
+            )
+        else:
+            self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=self.name)
         if self.security.username is not None:
             self.client.username_pw_set(self.security.username, self.security.password)
 
@@ -100,7 +116,36 @@ class MqttClient(BaseClient):
                 on_confirm()
 
     def _on_message(self, client, userdata, msg):
-        self.on_message(msg.topic, msg.payload, qos=msg.qos)
+        extra: Dict[str, Any] = {}
+        if active_tracer(self.router) is not None:
+            # MQTT 3.1.1 messages have no properties; v5 user properties are untrusted input.
+            try:
+                properties = msg.properties
+                carrier = None
+                if properties is not None:
+                    carrier = carrier_from_pairs(getattr(properties, "UserProperty", None) or [])
+            except Exception:
+                carrier = None
+            if carrier is not None:
+                extra["trace_headers"] = carrier
+        self.on_message(msg.topic, msg.payload, qos=msg.qos, **extra)
+
+    def _trace_properties(self, trace_headers: Dict[str, Any]) -> Optional[Properties]:
+        """MQTT 5 PUBLISH properties carrying the W3C keys as user properties (lowercase), else None."""
+        try:
+            pairs = [
+                (key, trace_headers[key])
+                for key in ("traceparent", "tracestate")
+                if isinstance(trace_headers.get(key), str)
+            ]
+            if not pairs:
+                return None
+            props = Properties(PacketTypes.PUBLISH)
+            props.UserProperty = pairs
+            return props
+        except Exception:
+            logger.debug(f"{self.name}: Could not build MQTT 5 trace properties", exc_info=True)
+            return None
 
     def connect(self):
         try:
@@ -147,8 +192,18 @@ class MqttClient(BaseClient):
         qos = kwargs.get('qos', 0)
         retain = kwargs.get('retain', False)
 
+        publish_args: Dict[str, Any] = {"qos": qos, "retain": retain}
+        trace_headers = kwargs.get("trace_headers")
+        if isinstance(trace_headers, dict):
+            if self.mqtt_version == 5:
+                trace_props = self._trace_properties(trace_headers)
+                if trace_props is not None:
+                    publish_args["properties"] = trace_props
+            else:
+                logger.debug(f"{self.name}: MQTT 3.1.1 has no message properties; trace context not injected.")
+
         try:
-            info = self.client.publish(topic, message, qos=qos, retain=retain)
+            info = self.client.publish(topic, message, **publish_args)
             rc = getattr(info, "rc", 0)
             if isinstance(rc, int) and rc != 0:
                 err = RuntimeError(f"MQTT publish failed with rc={rc}")

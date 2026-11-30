@@ -1,6 +1,7 @@
 import ssl
 import pika
 from postoffice.base_client import BaseClient
+from postoffice.otel.tracing import active_tracer, carrier_from_mapping
 from postoffice.registry import ClientRegistry
 from postoffice.security import SecurityConfig, ensure_security_config
 from typing import Optional, Callable, Union, Dict, Any
@@ -156,6 +157,14 @@ class AmqpClient(BaseClient):
         extra_kwargs = {"exchange": method.exchange}
         if properties and getattr(properties, 'delivery_mode', None) is not None:
             extra_kwargs["delivery_mode"] = properties.delivery_mode
+        if active_tracer(self.router) is not None:
+            # Header values are untrusted; carrier_from_mapping is strict and returns None when unusable.
+            try:
+                carrier = carrier_from_mapping(getattr(properties, "headers", None))
+            except Exception:
+                carrier = None
+            if carrier is not None:
+                extra_kwargs["trace_headers"] = carrier
 
         self.on_message(method.routing_key, body, ack_fn=ack_fn, nack_fn=nack_fn, **extra_kwargs)
 
@@ -185,13 +194,23 @@ class AmqpClient(BaseClient):
                     self.channel.queue_declare(queue=topic)
                     self._declared_queues.add(topic)
 
+                props_kwargs = {
+                    "delivery_mode": kwargs.get('delivery_mode', 1) # 1 = transient, 2 = persistent
+                }
+                trace_headers = kwargs.get("trace_headers")
+                if isinstance(trace_headers, dict):
+                    amqp_headers = {
+                        k: trace_headers[k]
+                        for k in ("traceparent", "tracestate")
+                        if isinstance(trace_headers.get(k), str)
+                    }
+                    if amqp_headers:
+                        props_kwargs["headers"] = amqp_headers
                 self.channel.basic_publish(
                     exchange=exchange,
                     routing_key=topic,
                     body=message,
-                    properties=pika.BasicProperties(
-                        delivery_mode=kwargs.get('delivery_mode', 1) # 1 = transient, 2 = persistent
-                    )
+                    properties=pika.BasicProperties(**props_kwargs)
                 )
                 if on_confirm:
                     on_confirm()

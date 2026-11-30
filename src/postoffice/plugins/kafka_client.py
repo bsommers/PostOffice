@@ -185,12 +185,16 @@ class KafkaClient(BaseClient):
 
         trace_headers = kwargs.get("trace_headers")
         if isinstance(trace_headers, dict):
-            # confluent-kafka needs bytes header values; only the W3C keys are ever forwarded.
-            kafka_headers = [
-                (k, str(trace_headers[k]).encode("utf-8"))
-                for k in ("traceparent", "tracestate")
-                if isinstance(trace_headers.get(k), str)
-            ]
+            # confluent-kafka needs bytes header values; only the W3C keys are ever forwarded and a
+            # value that cannot be encoded is skipped rather than failing the publish.
+            kafka_headers = []
+            for key in ("traceparent", "tracestate"):
+                value = trace_headers.get(key)
+                if isinstance(value, str):
+                    try:
+                        kafka_headers.append((key, value.encode("utf-8")))
+                    except UnicodeEncodeError:
+                        continue
             if kafka_headers:
                 produce_kwargs["headers"] = kafka_headers
 
