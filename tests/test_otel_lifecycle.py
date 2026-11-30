@@ -21,9 +21,21 @@ from postoffice.app import PostOffice  # noqa: E402
 
 
 def env_with(**extra):
-    """Copy of os.environ minus every OTEL_* key, plus ``extra``."""
+    """Copy of os.environ minus every OTEL_* key, plus ``extra``.
+
+    When ``extra`` sets an OTLP endpoint without mentioning the traces endpoint or
+    ``OTEL_TRACES_EXPORTER``, ``OTEL_TRACES_EXPORTER=none`` is added so metrics-focused suites stay
+    metrics-only (a base endpoint also enables traces since Phase 12). Trace tests opt in explicitly.
+    """
     env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")}
     env.update(extra)
+    if (
+        ("OTEL_EXPORTER_OTLP_ENDPOINT" in extra or "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT" in extra)
+        and "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" not in extra
+        and "OTEL_TRACES_EXPORTER" not in extra
+    ):
+        # Phase 12 (planning D-08): a base endpoint also enables traces; metrics-only suites opt out.
+        env["OTEL_TRACES_EXPORTER"] = "none"
     return env
 
 
@@ -358,6 +370,22 @@ class LifecycleTests(_FactoryMixin, unittest.TestCase):
             self.assertTrue(self.collector.wait_for_requests(1))
             po.stop()
         self.assertFalse(wait_until(lambda: bool(otel_threads()), timeout=0.2))
+
+    def test_traces_opt_out_keeps_the_thread_list_metrics_only(self):
+        with mock.patch.dict(os.environ, self._env(OTEL_TRACES_EXPORTER="none"), clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.start()
+            self.assertEqual(otel_threads(), ["postoffice-otel-metrics"])
+
+    def test_base_endpoint_without_opt_out_also_starts_the_traces_thread(self):
+        # Pins the Phase 12 default (planning D-08): the base endpoint enables metrics and traces.
+        env = {k: v for k, v in self._env().items() if k != "OTEL_TRACES_EXPORTER"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            po = PostOffice()
+            self.addCleanup(po.stop)
+            po.start()
+            self.assertEqual(sorted(otel_threads()), ["postoffice-otel-metrics", "postoffice-otel-traces"])
 
 
 class OutageSafetyTests(unittest.TestCase):

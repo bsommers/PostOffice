@@ -1,6 +1,7 @@
 from confluent_kafka import Consumer, Producer, KafkaError
 from postoffice.base_client import BaseClient
 from postoffice.native import NativeKafkaTracker
+from postoffice.otel.tracing import active_tracer, carrier_from_pairs
 from postoffice.registry import ClientRegistry
 from postoffice.security import SecurityConfig, ensure_security_config
 from typing import Optional, Callable, Union, Dict, Any, Tuple
@@ -182,6 +183,17 @@ class KafkaClient(BaseClient):
         if partition != -1:
             produce_kwargs["partition"] = partition
 
+        trace_headers = kwargs.get("trace_headers")
+        if isinstance(trace_headers, dict):
+            # confluent-kafka needs bytes header values; only the W3C keys are ever forwarded.
+            kafka_headers = [
+                (k, str(trace_headers[k]).encode("utf-8"))
+                for k in ("traceparent", "tracestate")
+                if isinstance(trace_headers.get(k), str)
+            ]
+            if kafka_headers:
+                produce_kwargs["headers"] = kafka_headers
+
         try:
             self.producer.produce(**produce_kwargs)
             self.producer.poll(0)
@@ -239,13 +251,23 @@ class KafkaClient(BaseClient):
                     except Exception as e:
                         logger.error(f"Error committing offset: {e}")
 
+            extra: Dict[str, Any] = {}
+            if active_tracer(self.router) is not None:
+                try:
+                    carrier = carrier_from_pairs(msg.headers())
+                except Exception:
+                    carrier = None
+                if carrier is not None:
+                    extra["trace_headers"] = carrier
+
             self.on_message(
                 msg.topic(),
                 msg.value(),
                 ack_fn=_ack,
                 key=msg.key(),
                 partition=msg.partition(),
-                offset=msg.offset()
+                offset=msg.offset(),
+                **extra
             )
 
 

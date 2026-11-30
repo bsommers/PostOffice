@@ -48,6 +48,7 @@ class PostOffice:
         self._native_metrics_port: Optional[int] = None
         self._started = False
         self._otel_exporter: Optional[Any] = None
+        self._trace_exporter: Optional[Any] = None
         if use_native_engine:
             from postoffice.native import NativeEngine
 
@@ -360,6 +361,38 @@ class PostOffice:
         except Exception as exc:
             logger.warning("OTLP metrics export failed to stop cleanly (%s)", type(exc).__name__)
 
+    def _start_tracing(self) -> None:
+        """Starts the opt-in OTLP trace exporter and installs the tracer on the Router; never raises.
+
+        Unlike metrics, the Python tracer also starts under the native engine: the Python Router still
+        routes live adapter traffic while native spans cover ``route_native`` hosts (planning D-10).
+        """
+        if self._trace_exporter is not None and self._trace_exporter.is_running:
+            return
+        try:
+            from postoffice.otel.trace_export import TraceExporter
+
+            exporter = TraceExporter.from_env(self.metrics_manager)
+            if exporter is not None:
+                exporter.start()
+                self._trace_exporter = exporter
+                self.router.tracer = exporter.tracer
+        except Exception as exc:
+            self._trace_exporter = None
+            self.router.tracer = None
+            logger.warning("OTLP trace export failed to start (%s)", type(exc).__name__)
+
+    def _stop_tracing(self) -> None:
+        """Stops the trace exporter if one is running (idempotent). The tracer is detached first."""
+        self.router.tracer = None
+        exporter, self._trace_exporter = self._trace_exporter, None
+        if exporter is None:
+            return
+        try:
+            exporter.stop()
+        except Exception as exc:
+            logger.warning("OTLP trace export failed to stop cleanly (%s)", type(exc).__name__)
+
     def start(self) -> None:
         """
         Starts connections for all registered brokers and metrics HTTP server if configured.
@@ -375,6 +408,7 @@ class PostOffice:
                 self.router.metrics.start_server(self.metrics_port, addr=self.metrics_addr)
         self._started = True
         self._start_otel()
+        self._start_tracing()
 
         logger.info("Starting all PostOffice broker connections...")
         for name, broker in self.brokers.items():
@@ -390,6 +424,7 @@ class PostOffice:
         logger.info("Stopping all PostOffice broker connections...")
         self._started = False
         self._stop_native_metrics()
+        self._stop_tracing()
         self._stop_otel()
         self.router.metrics.stop_server()
         for name, broker in self.brokers.items():
