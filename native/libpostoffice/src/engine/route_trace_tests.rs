@@ -53,7 +53,7 @@ fn case(name: &str) -> Case {
     let mut st = fanout_state();
     let mut topic = "sensors/temp".to_string();
     let mut payload = b"hello".to_vec();
-    let mut kwargs: Vec<(String, JsonValue)> =
+    let kwargs: Vec<(String, JsonValue)> =
         vec![("qos".to_string(), JsonValue::Number(1.0, true))];
     match name {
         "fanout" => {}
@@ -123,7 +123,6 @@ fn case(name: &str) -> Case {
         }
         other => panic!("unknown case {other}"),
     }
-    kwargs.shrink_to_fit();
     Case { st, topic, payload, kwargs }
 }
 

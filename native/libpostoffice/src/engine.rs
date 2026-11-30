@@ -13,7 +13,7 @@ use crate::firewall::{Action, Firewall, MessageContext, TokenBucket};
 use crate::governor::MemoryGovernor;
 use crate::json::{parse_json, scan_json, JsonValue};
 use crate::otlp::config::{print_warnings, OtlpConfig};
-use crate::otlp::trace::{TraceRecorder, TraceSettings};
+use crate::otlp::trace::{MessageTrace, TraceRecorder, TraceSettings};
 use crate::otlp::{ExporterHandle, OtlpOptions};
 use crate::signing::{escape_str_inner, extract_envelope, validate_action_json, HmacSigner};
 use crate::trie::TopicTrie;
@@ -1356,6 +1356,10 @@ impl EngineState {
         outcome
     }
 
+    /// Thin tracing wrapper around [`Self::route_core`]. With no tracer installed it costs one
+    /// `Option` check and builds nothing. `trace_headers` is reserved for the tracer: when the key
+    /// is present the routing logic sees a copy of the kwargs without it, so it can never reach
+    /// a route filter or a publish kwarg (C1).
     fn route_inner(
         &mut self,
         source_broker: &str,
@@ -1363,6 +1367,52 @@ impl EngineState {
         payload: &[u8],
         source_kwargs: &JsonValue,
         now_sec: f64,
+    ) -> JsonValue {
+        let stripped;
+        let kwargs = if source_kwargs.get("trace_headers").is_some() {
+            stripped = without_trace_headers(source_kwargs);
+            &stripped
+        } else {
+            source_kwargs
+        };
+        let mut mt: Option<MessageTrace> = None;
+        if let Some(recorder) = self.tracer.clone() {
+            let (traceparent, tracestate) = carrier_strs(source_kwargs);
+            let protocol = self
+                .brokers
+                .get(source_broker)
+                .map_or("", |b| b.protocol.as_str());
+            mt = Some(recorder.begin_message(
+                source_broker,
+                protocol,
+                source_topic,
+                payload.len(),
+                traceparent,
+                tracestate,
+            ));
+        }
+        let outcome = self.route_core(
+            source_broker,
+            source_topic,
+            payload,
+            kwargs,
+            now_sec,
+            &mut mt,
+        );
+        if let Some(m) = mt.as_mut() {
+            m.finish();
+        }
+        outcome
+    }
+
+    fn route_core(
+        &mut self,
+        source_broker: &str,
+        source_topic: &str,
+        payload: &[u8],
+        source_kwargs: &JsonValue,
+        now_sec: f64,
+        mt: &mut Option<MessageTrace>,
     ) -> JsonValue {
         let mut published: Vec<JsonValue> = Vec::new();
         let mut dlq_published: Vec<JsonValue> = Vec::new();
@@ -1390,6 +1440,9 @@ impl EngineState {
                 }
                 let acked = verdict.action == Action::Drop;
                 let nacked = verdict.action == Action::Reject;
+                if let Some(m) = mt.as_mut() {
+                    m.block_at_ingress(verdict.action.as_str());
+                }
                 return Self::build_outcome(
                     acked,
                     nacked,
@@ -1401,6 +1454,10 @@ impl EngineState {
                     dlq_published,
                 );
             }
+        }
+
+        if let Some(m) = mt.as_mut() {
+            m.begin_route();
         }
 
         // 2. TopicTrie match
@@ -1433,6 +1490,7 @@ impl EngineState {
                     &mut dlq_published,
                 ) {
                     Ok(true) => {
+                        mark_route(mt, "unroutable");
                         return Self::build_outcome(
                             true,
                             false,
@@ -1445,6 +1503,7 @@ impl EngineState {
                         );
                     }
                     Err(requeue) => {
+                        mark_route(mt, "dlq_recursion");
                         return Self::build_outcome(
                             false,
                             true,
@@ -1462,6 +1521,7 @@ impl EngineState {
             if policy == "drop" {
                 self.metrics
                     .record_error(source_broker, "unroutable_dropped");
+                mark_route(mt, "unroutable_dropped");
                 return Self::build_outcome(
                     true,
                     false,
@@ -1475,6 +1535,7 @@ impl EngineState {
             } else {
                 self.metrics
                     .record_error(source_broker, "unroutable_nacked");
+                mark_route(mt, "unroutable_nacked");
                 return Self::build_outcome(
                     false,
                     true,
@@ -1500,6 +1561,9 @@ impl EngineState {
             }
         }
         if active_route_cfgs.is_empty() {
+            if let Some(m) = mt.as_mut() {
+                m.mark("filtered", false);
+            }
             return Self::build_outcome(
                 true,
                 false,
@@ -1601,6 +1665,21 @@ impl EngineState {
                 match res {
                     Ok(bytes) => bytes,
                     Err(e) => {
+                        if let Some(m) = mt.as_mut() {
+                            let proto = self
+                                .brokers
+                                .get(&target_client)
+                                .map_or("", |b| b.protocol.as_str());
+                            let rid = route_id(source_broker, source_topic, &target_client, &target_topic);
+                            m.fail_egress(
+                                &rid,
+                                &target_client,
+                                proto,
+                                &target_topic,
+                                payload.len(),
+                                "schema_validation_error",
+                            );
+                        }
                         self.metrics
                             .record_error(source_broker, "schema_validation_error");
                         self.metrics
@@ -1629,6 +1708,17 @@ impl EngineState {
             };
 
             let Some(broker_reg) = self.brokers.get(&target_client) else {
+                if let Some(m) = mt.as_mut() {
+                    let rid = route_id(source_broker, source_topic, &target_client, &target_topic);
+                    m.fail_egress(
+                        &rid,
+                        &target_client,
+                        "",
+                        &target_topic,
+                        out_bytes.len(),
+                        "unregistered_target",
+                    );
+                }
                 self.metrics
                     .record_error(source_broker, "unregistered_target");
                 if !any_failed {
@@ -1651,6 +1741,17 @@ impl EngineState {
             };
 
             if broker_reg.fail_publish {
+                if let Some(m) = mt.as_mut() {
+                    let rid = route_id(source_broker, source_topic, &target_client, &target_topic);
+                    m.fail_egress(
+                        &rid,
+                        &target_client,
+                        broker_reg.protocol.as_str(),
+                        &target_topic,
+                        out_bytes.len(),
+                        "publish_failure",
+                    );
+                }
                 self.metrics.record_error(source_broker, "publish_failure");
                 self.metrics
                     .record_routed(source_broker, &target_client, "error");
@@ -1673,7 +1774,18 @@ impl EngineState {
                 continue;
             }
 
-            published.push(JsonValue::Object(vec![
+            let trace_entry = mt.as_mut().map(|m| {
+                let rid = route_id(source_broker, source_topic, &target_client, &target_topic);
+                let (handle, traceparent, tracestate) = m.start_egress(
+                    &rid,
+                    &target_client,
+                    broker_reg.protocol.as_str(),
+                    &target_topic,
+                    out_bytes.len(),
+                );
+                trace_json(handle, traceparent, tracestate)
+            });
+            let mut entry = vec![
                 (
                     "target_broker".to_string(),
                     JsonValue::Str(target_client.clone()),
@@ -1684,7 +1796,11 @@ impl EngineState {
                     JsonValue::Str(crate::signing::hex_encode(&out_bytes)),
                 ),
                 ("kwargs".to_string(), JsonValue::Object(publish_kwargs)),
-            ]));
+            ];
+            if let Some(tj) = trace_entry {
+                entry.push(("trace".to_string(), tj));
+            }
+            published.push(JsonValue::Object(entry));
             self.metrics
                 .record_routed(source_broker, &target_client, "success");
         }
@@ -1999,6 +2115,71 @@ impl EngineState {
             }
             _ => {}
         }
+    }
+}
+
+/// Marks the route span with an unroutable outcome (ERROR plus `postoffice.reason`).
+fn mark_route(mt: &mut Option<MessageTrace>, reason: &str) {
+    if let Some(m) = mt.as_mut() {
+        m.mark(reason, true);
+    }
+}
+
+/// `postoffice.route_id` (C3): the concrete source topic, not the route pattern.
+fn route_id(source_broker: &str, source_topic: &str, target_broker: &str, target_topic: &str) -> String {
+    let mut s = String::with_capacity(
+        source_broker.len() + source_topic.len() + target_broker.len() + target_topic.len() + 4,
+    );
+    s.push_str(source_broker);
+    s.push(':');
+    s.push_str(source_topic);
+    s.push_str("->");
+    s.push_str(target_broker);
+    s.push(':');
+    s.push_str(target_topic);
+    s
+}
+
+/// The sibling `trace` object of a published entry (C1): traceparent, tracestate only when a
+/// valid one came in, and the open-egress handle (0 when unsampled).
+fn trace_json(handle: u64, traceparent: String, tracestate: Option<String>) -> JsonValue {
+    let mut e = Vec::with_capacity(3);
+    e.push(("traceparent".to_string(), JsonValue::Str(traceparent)));
+    if let Some(ts) = tracestate {
+        e.push(("tracestate".to_string(), JsonValue::Str(ts)));
+    }
+    e.push(("span".to_string(), JsonValue::Number(handle as f64, true)));
+    JsonValue::Object(e)
+}
+
+/// Longest `traceparent` / `tracestate` the engine will even look at (C1, ASVS V5).
+const MAX_CARRIER_LEN: usize = 512;
+
+/// Reads the carrier strings out of `trace_headers`. Anything other than an object with string
+/// fields within the length caps is ignored (the message becomes a new root).
+fn carrier_strs(kwargs: &JsonValue) -> (Option<&str>, Option<&str>) {
+    let Some(h @ JsonValue::Object(_)) = kwargs.get("trace_headers") else {
+        return (None, None);
+    };
+    let field = |name: &str| {
+        h.get(name)
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= MAX_CARRIER_LEN)
+    };
+    (field("traceparent"), field("tracestate"))
+}
+
+/// A copy of the kwargs object without the reserved `trace_headers` key.
+fn without_trace_headers(kwargs: &JsonValue) -> JsonValue {
+    match kwargs {
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .filter(|(k, _)| k != "trace_headers")
+                .cloned()
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
