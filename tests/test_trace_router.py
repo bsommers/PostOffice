@@ -97,6 +97,9 @@ class Harness:
     def __init__(self, traced=True, source_protocol="kafka", dlq=False, sink=None):
         self.events = []
         self.router = Router()
+        # Delayed requeues are never delivered here: a real 0.5 s Timer fires into
+        # ``events`` mid-comparison on a slow run and makes the on/off check flaky.
+        self.router.set_retry_policy(scheduler=lambda delay, fn: None)
         self.sink = sink if sink is not None else Sink()
         if traced:
             self.router.tracer = Tracer(self.sink)
