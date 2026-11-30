@@ -28,6 +28,8 @@ pub struct MetricsSnapshot {
     pub ingress: BTreeMap<(String, String, String), u64>,
     pub sender_events: BTreeMap<(String, String), u64>,
     pub control_events: BTreeMap<String, u64>,
+    /// Current `signal="traces"` drop count; `None` until the traces exporter has started.
+    pub dropped_traces: Option<u64>,
 }
 
 impl MetricsSnapshot {
@@ -44,6 +46,10 @@ impl MetricsSnapshot {
             ingress: reg.ingress.clone(),
             sender_events: reg.sender_events.clone(),
             control_events: reg.control_events.clone(),
+            dropped_traces: reg
+                .otel_dropped_traces
+                .as_ref()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
         }
     }
 }
@@ -361,8 +367,14 @@ pub fn encode_otlp_json(
         now_unix_ns,
     ));
 
+    let mut pts: Vec<Point<'_>> = Vec::new();
     if let Some(n) = dropped {
-        let pts: Vec<Point<'_>> = vec![(vec![("signal", "metrics")], n as f64)];
+        pts.push((vec![("signal", "metrics")], n as f64));
+    }
+    if let Some(n) = snap.dropped_traces {
+        pts.push((vec![("signal", "traces")], n as f64));
+    }
+    if !pts.is_empty() {
         metrics.extend(sum_metric(
             "postoffice_otel_dropped_total",
             &pts,
@@ -644,6 +656,42 @@ mod tests {
         assert_eq!(p.get("asDouble").and_then(|v| v.as_f64()), Some(7.0));
         let none = parse(&encode(&r, 1_000, None).unwrap());
         assert!(find(&none, "postoffice_otel_dropped_total").is_none());
+    }
+
+    #[test]
+    fn traces_data_point_exists_only_when_the_traces_counter_exists_and_matches_it() {
+        let mut r = populated();
+        // No traces counter: one point, signal=metrics, exactly as before.
+        let root = parse(&encode(&r, 1_000, Some(7)).unwrap());
+        let d = find(&root, "postoffice_otel_dropped_total").expect("family");
+        assert_eq!(points_of(d).len(), 1);
+
+        let c = r.ensure_otel_dropped_traces();
+        c.fetch_add(5, std::sync::atomic::Ordering::Relaxed);
+        let root = parse(&encode(&r, 1_000, Some(7)).unwrap());
+        let d = find(&root, "postoffice_otel_dropped_total").expect("family");
+        let pts = points_of(d);
+        assert_eq!(pts.len(), 2);
+        assert_eq!(attr_value(&pts[0], "signal").as_deref(), Some("metrics"));
+        assert_eq!(pts[0].get("asDouble").and_then(|v| v.as_f64()), Some(7.0));
+        assert_eq!(attr_value(&pts[1], "signal").as_deref(), Some("traces"));
+        assert_eq!(pts[1].get("asDouble").and_then(|v| v.as_f64()), Some(5.0));
+        // Only one metric family carries the two points.
+        let count = metric_list(&root)
+            .iter()
+            .filter(|m| name_of(m) == "postoffice_otel_dropped_total")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_traces_only_counter_still_yields_the_traces_point() {
+        let mut r = registry();
+        r.ensure_otel_dropped_traces();
+        let root = parse(&encode(&r, 10, None).unwrap());
+        let ms = metric_list(&root);
+        assert_eq!(ms.len(), 1);
+        assert_eq!(attr_value(&points_of(&ms[0])[0], "signal").as_deref(), Some("traces"));
     }
 
     #[test]

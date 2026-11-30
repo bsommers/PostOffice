@@ -28,6 +28,7 @@ from prometheus_client.parser import text_string_to_metric_families  # noqa: E40
 from postoffice.native import NativeEngine  # noqa: E402
 
 DROPPED_SAMPLE = 'postoffice_otel_dropped_total{signal="metrics"} 0.0'
+TRACES_DROPPED_SAMPLE = 'postoffice_otel_dropped_total{signal="traces"} 0.0'
 
 
 class TracerEndToEndTests(unittest.TestCase):
@@ -139,9 +140,10 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn(DROPPED_SAMPLE, text)
         self.assertIn(
             "# HELP postoffice_otel_dropped_total "
-            "Telemetry export batches dropped before delivery, by signal",
+            "Telemetry export items (batches or spans) dropped before delivery, by signal",
             text,
         )
+        self.assertNotIn('postoffice_otel_dropped_total{signal="traces"}', text)
         self.assertIn("# TYPE postoffice_otel_dropped_total counter", text)
         self.assertLess(
             text.index("postoffice_control_events_total"),
@@ -149,6 +151,53 @@ class LifecycleTests(unittest.TestCase):
         )
         engine.stop_metrics_server()
         self.assertIn(DROPPED_SAMPLE, engine.metrics_text())
+
+    def test_traces_dropped_sample_appears_once_the_traces_exporter_starts(self):
+        env = env_with(
+            OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url,
+            OTEL_METRIC_EXPORT_INTERVAL="50",
+            OTEL_TRACES_EXPORTER="otlp",
+        )
+        with mock.patch.dict(os.environ, env, clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            self.assertNotIn("postoffice_otel_dropped", engine.metrics_text())
+            engine.start_metrics_server("127.0.0.1", 0)
+        text = engine.metrics_text()
+        self.assertEqual(text.count("# HELP postoffice_otel_dropped_total"), 1)
+        self.assertEqual(text.count("# TYPE postoffice_otel_dropped_total"), 1)
+        self.assertIn(DROPPED_SAMPLE, text)
+        self.assertIn(TRACES_DROPPED_SAMPLE, text)
+        self.assertLess(text.index(DROPPED_SAMPLE), text.index(TRACES_DROPPED_SAMPLE))
+        engine.stop_metrics_server()
+        self.assertIn(TRACES_DROPPED_SAMPLE, engine.metrics_text())
+
+    def test_traces_only_configuration_renders_only_the_traces_sample(self):
+        env = env_with(
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=self.collector.url + "/v1/traces",
+        )
+        with mock.patch.dict(os.environ, env, clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+        text = engine.metrics_text()
+        self.assertIn(TRACES_DROPPED_SAMPLE, text)
+        self.assertNotIn('signal="metrics"', text)
+        self.assertEqual(text.count("# HELP postoffice_otel_dropped_total"), 1)
+
+    def test_traces_dropped_sample_absent_when_traces_opted_out(self):
+        env = env_with(
+            OTEL_EXPORTER_OTLP_ENDPOINT=self.collector.url,
+            OTEL_METRIC_EXPORT_INTERVAL="50",
+            OTEL_TRACES_EXPORTER="none",
+        )
+        with mock.patch.dict(os.environ, env, clear=True):
+            engine = routed_engine()
+            self.addCleanup(engine.stop_metrics_server)
+            engine.start_metrics_server("127.0.0.1", 0)
+        text = engine.metrics_text()
+        self.assertIn(DROPPED_SAMPLE, text)
+        self.assertNotIn('signal="traces"', text)
 
     def test_start_twice_leaves_one_thread(self):
         with mock.patch.dict(os.environ, self._enabled_env(), clear=True):
