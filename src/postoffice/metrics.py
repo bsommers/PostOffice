@@ -184,7 +184,7 @@ class MetricsManager:
             if self._otel_dropped is None:
                 self._otel_dropped = Counter(
                     'postoffice_otel_dropped_total',
-                    'Telemetry export batches dropped before delivery, by signal',
+                    'Telemetry export items (batches or spans) dropped before delivery, by signal',
                     ['signal'],
                     registry=self.registry
                 )
