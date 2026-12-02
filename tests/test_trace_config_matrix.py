@@ -161,12 +161,14 @@ class ConfigMatrixBase(unittest.TestCase):
             po.add_route("src", "in/#", "dst", "out/x")
             po.start()
         try:
-            enabled = len([t for t in threading.enumerate() if t.name == "postoffice-otel-traces"]) - before == 1
             po.router.route("src", "in/a", b"root", ack_fn=lambda: None)
             po.router.route(
                 "src", "in/a", b"child", ack_fn=lambda: None, trace_headers={"traceparent": TP_SAMPLED}
             )
-            return (enabled,) + _observe(self.collector, expected)
+            observed = _observe(self.collector, expected)
+            # Counted after the traffic: a native thread sets its kernel name a moment after it spawns.
+            enabled = len([t for t in threading.enumerate() if t.name == "postoffice-otel-traces"]) - before == 1
+            return (enabled,) + observed
         finally:
             po.stop()
 
@@ -176,7 +178,6 @@ class ConfigMatrixBase(unittest.TestCase):
             engine = routed_engine(messages=0)
             engine.start_otlp_export()
         try:
-            enabled = native_trace_threads() - before == 1
             for carrier in (None, {"traceparent": TP_SAMPLED}):
                 kwargs = None if carrier is None else {"trace_headers": carrier}
                 out = engine.route("src", "in/a", b"x", source_kwargs=kwargs, now_sec=10.0)
@@ -184,7 +185,9 @@ class ConfigMatrixBase(unittest.TestCase):
                     trace = entry.get("trace")
                     if trace:
                         engine.end_egress(trace["span"], True)
-            return (enabled,) + _observe(self.collector, expected)
+            observed = _observe(self.collector, expected)
+            enabled = native_trace_threads() - before == 1  # see the note in observe_python
+            return (enabled,) + observed
         finally:
             engine.stop_otlp_export()
 
