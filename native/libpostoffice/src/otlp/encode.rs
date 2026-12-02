@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::engine::{DurationHistogram, MetricsRegistry, DURATION_BUCKET_BOUNDS};
+use crate::engine::{CounterKey, DurationHistogram, MetricsRegistry, DURATION_BUCKET_BOUNDS};
 use crate::json::write_escaped_str;
 
 /// `AGGREGATION_TEMPORALITY_CUMULATIVE`.
@@ -38,23 +38,13 @@ pub struct MetricsSnapshot {
     pub dropped_traces: Option<u64>,
 }
 
+/// Series of one counter family; all label values are copied (the family's attribute names
+/// pick the ones in use, so padding is ignored when encoding).
 #[inline(never)]
-fn series3(map: &BTreeMap<(String, String, String), u64>) -> Vec<Series> {
+fn series(map: &BTreeMap<CounterKey, u64>) -> Vec<Series> {
     map.iter()
         .map(|((a, b, c), n)| (vec![a.clone(), b.clone(), c.clone()], *n))
         .collect()
-}
-
-#[inline(never)]
-fn series2(map: &BTreeMap<(String, String), u64>) -> Vec<Series> {
-    map.iter()
-        .map(|((a, b), n)| (vec![a.clone(), b.clone()], *n))
-        .collect()
-}
-
-#[inline(never)]
-fn series1(map: &BTreeMap<String, u64>) -> Vec<Series> {
-    map.iter().map(|(a, n)| (vec![a.clone()], *n)).collect()
 }
 
 impl MetricsSnapshot {
@@ -72,13 +62,13 @@ impl MetricsSnapshot {
                 .iter()
                 .map(|(k, n)| (vec![k.clone()], (*n).max(0) as u64))
                 .collect(),
-            messages_routed: series3(&reg.messages_routed),
-            routing_errors: series2(&reg.routing_errors),
-            dlq_messages: series3(&reg.dlq_messages),
-            dlq_refused: series2(&reg.dlq_refused),
-            ingress: series3(&reg.ingress),
-            sender_events: series2(&reg.sender_events),
-            control_events: series1(&reg.control_events),
+            messages_routed: series(&reg.messages_routed),
+            routing_errors: series(&reg.routing_errors),
+            dlq_messages: series(&reg.dlq_messages),
+            dlq_refused: series(&reg.dlq_refused),
+            ingress: series(&reg.ingress),
+            sender_events: series(&reg.sender_events),
+            control_events: series(&reg.control_events),
             dropped_traces: reg
                 .otel_dropped_traces
                 .as_ref()

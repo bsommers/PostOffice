@@ -301,6 +301,9 @@ impl DurationHistogram {
     }
 }
 
+/// Label values of one counter series (see [`MetricsRegistry`]).
+pub type CounterKey = (String, String, String);
+
 pub struct MetricsRegistry {
     /// Wall-clock creation time (unix ns, 0 on clock error); the cumulative start time that
     /// the OTLP exporter reports for every counter and histogram point.
@@ -309,13 +312,15 @@ pub struct MetricsRegistry {
     guards: HashMap<String, LabelGuard>,
     pub routing_duration: BTreeMap<String, DurationHistogram>,
     pub inflight: BTreeMap<String, i64>,
-    pub messages_routed: BTreeMap<(String, String, String), u64>,
-    pub routing_errors: BTreeMap<(String, String), u64>,
-    pub dlq_messages: BTreeMap<(String, String, String), u64>,
-    pub dlq_refused: BTreeMap<(String, String), u64>,
-    pub ingress: BTreeMap<(String, String, String), u64>,
-    pub sender_events: BTreeMap<(String, String), u64>,
-    pub control_events: BTreeMap<String, u64>,
+    /// Counter families share one key type so the map code is instantiated once: the label
+    /// values in key order, padded with empty strings (padding does not change the order).
+    pub messages_routed: BTreeMap<CounterKey, u64>,
+    pub routing_errors: BTreeMap<CounterKey, u64>,
+    pub dlq_messages: BTreeMap<CounterKey, u64>,
+    pub dlq_refused: BTreeMap<CounterKey, u64>,
+    pub ingress: BTreeMap<CounterKey, u64>,
+    pub sender_events: BTreeMap<CounterKey, u64>,
+    pub control_events: BTreeMap<CounterKey, u64>,
     /// `postoffice_otel_dropped_total{signal="metrics"}`; `None` (family not rendered) until
     /// the OTLP exporter has been started, and kept after it stops (matches Python).
     pub otel_dropped: Option<Arc<AtomicU64>>,
@@ -386,7 +391,7 @@ impl MetricsRegistry {
         let sb = self.label("source_broker", source_broker);
         *self
             .routing_errors
-            .entry((sb, error_type.to_string()))
+            .entry((sb, error_type.to_string(), String::new()))
             .or_insert(0) += 1;
     }
 
@@ -401,7 +406,7 @@ impl MetricsRegistry {
         let sb = self.label("source_broker", source_broker);
         *self
             .dlq_refused
-            .entry((sb, reason.to_string()))
+            .entry((sb, reason.to_string(), String::new()))
             .or_insert(0) += 1;
     }
 
@@ -417,7 +422,7 @@ impl MetricsRegistry {
         let sb = self.label("source_broker", source_broker);
         *self
             .sender_events
-            .entry((sb, category.to_string()))
+            .entry((sb, category.to_string(), String::new()))
             .or_insert(0) += 1;
     }
 
@@ -438,7 +443,10 @@ impl MetricsRegistry {
     }
 
     pub fn record_control_event(&mut self, result: &str) {
-        *self.control_events.entry(result.to_string()).or_insert(0) += 1;
+        *self
+            .control_events
+            .entry((result.to_string(), String::new(), String::new()))
+            .or_insert(0) += 1;
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -464,7 +472,7 @@ impl MetricsRegistry {
             "Total number of routing and delivery errors encountered",
             "counter",
         );
-        for ((sb, err), count) in &self.routing_errors {
+        for ((sb, err, _), count) in &self.routing_errors {
             prom_int(
                 &mut out,
                 "postoffice_routing_errors_total",
@@ -531,7 +539,7 @@ impl MetricsRegistry {
             "Total number of Dead Letter Queue writes refused by the DLQ budget",
             "counter",
         );
-        for ((sb, reason), count) in &self.dlq_refused {
+        for ((sb, reason, _), count) in &self.dlq_refused {
             prom_int(
                 &mut out,
                 "postoffice_dlq_refused_total",
@@ -561,7 +569,7 @@ impl MetricsRegistry {
             "Problem events attributed to senders, by category (per-sender detail: sender_report)",
             "counter",
         );
-        for ((sb, cat), count) in &self.sender_events {
+        for ((sb, cat, _), count) in &self.sender_events {
             prom_int(
                 &mut out,
                 "postoffice_sender_events_total",
@@ -591,7 +599,7 @@ impl MetricsRegistry {
             "Control Plane events and state entries seen by a Data Plane worker, by outcome",
             "counter",
         );
-        for (res, count) in &self.control_events {
+        for ((res, _, _), count) in &self.control_events {
             prom_int(
                 &mut out,
                 "postoffice_control_events_total",
