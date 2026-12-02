@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Distributed Tracing & Context Propagation (Phase 12):**
+  - `OTEL-03`: opt-in OTLP/HTTP JSON traces from both engines (Python [`src/postoffice/otel/tracing.py`](src/postoffice/otel/tracing.py) and `trace_export.py`, native [`native/libpostoffice/src/otlp/trace.rs`](native/libpostoffice/src/otlp/trace.rs)): one `ingress` (CONSUMER), `route` (INTERNAL) and `egress` (PRODUCER) span per message and matched target, a fixed attribute whitelist (never payload content or header values other than trace ids), and status plus `postoffice.reason` for every failure branch. Python and native emit identical span sets (`tests/test_trace_parity.py`). See [Observability & DLQ](docs/user-guide/observability-and-dlq.md#distributed-tracing-otlp-traces).
+  - `OTEL-04`: W3C Trace Context (`traceparent`, `tracestate`) is extracted and injected across MQTT 5 user properties, AMQP headers, Kafka headers, HTTP and webhook headers, and WebSocket JSON envelope fields; a relayed message is one connected trace across hops and across a native middle hop (`tests/test_trace_multihop.py`). Absent, malformed or carrier-less ingress starts a new trace and is routed and acknowledged normally. Parent-based ratio sampling; unsampled messages still propagate flag `00`.
+  - `OTEL-06` re-verified for the traces signal: off by default, bounded drop-oldest span ring (2048) and native open-egress table (4096), drops counted in `postoffice_otel_dropped_total{signal="traces"}`, and a down, slow or erroring collector never affects routing or acks (`tests/test_otel_trace_outage.py`, `tests/test_native_trace.py`).
+  - Additive C ABI function `po_engine_trace_end` (and `NativeEngine.end_egress`, `PostOffice.end_native_egress`) to complete native egress spans; the native route outcome gains `published[i].trace` only while tracing is active. `PO_ABI_VERSION` is unchanged.
+  - `mqtt_version` broker option (`4` default, `5` opt-in) for the `mqtt` and `nanomq` brokers; MQTT 3.1.1 cannot carry a trace context.
+  - New environment variables: `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (and the `_HEADERS`, `_TIMEOUT` and `_PROTOCOL` variants), `OTEL_TRACES_EXPORTER`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` and `OTEL_BSP_SCHEDULE_DELAY`. An unrecognized `OTEL_TRACES_SAMPLER` disables tracing with a warning.
+  - `ShadowHarness` ignores the trace carrier keys (`trace_headers` on Python egress entries, `trace` on native entries) when comparing engines; every other divergence is still reported.
+  - No new dependency in either engine (`requirements.txt`, `Cargo.toml` and `Cargo.lock` are unchanged).
 - **Native OTLP Metrics Export (Phase 11):**
   - `OTEL-02`: opt-in OTLP/HTTP JSON export from `native/libpostoffice` ([`src/otlp/`](native/libpostoffice/src/otlp/)) with the same metric names, kinds and label sets as the Python exporter and the same `OTEL_*` variables; std-only with no new Rust dependency. `https://` endpoints are refused with a warning that recommends a local collector or sidecar. See [Observability & DLQ](docs/user-guide/observability-and-dlq.md#native-engine-export).
   - Safety gate: bounded drop-oldest queue (2048 batches, 16 MiB) counted in `postoffice_otel_dropped_total`, capped jittered backoff; a collector outage never affects routing or acks (`tests/test_native_otlp_outage.py`).
@@ -23,8 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `NMET-04`: Python-vs-native exposition parity check in [`src/postoffice/metrics_parity.py`](src/postoffice/metrics_parity.py) and `ShadowHarness.metrics_diffs` (`tests/test_native_metrics_parity.py`).
 
 ### Changed
+- **Behavior change on upgrade:** `OTEL_EXPORTER_OTLP_ENDPOINT` alone now also enables traces (`<endpoint>/v1/traces`). Deployments that set only the base endpoint for metrics start exporting traces; opt out with `OTEL_TRACES_EXPORTER=none`, or set only `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`.
+- The `postoffice_otel_dropped_total` HELP text now reads "Telemetry export items (batches or spans) dropped before delivery, by signal" (it counts spans for `signal="traces"`), in both engines.
 - With `use_native_engine=True`, the native metrics server replaces the Python metrics server.
-- With `use_native_engine=True`, the native engine exports OTLP metrics itself, whether or not a native metrics server is configured; the Python exporter stays off.
+- With `use_native_engine=True`, the native engine exports OTLP metrics itself, whether or not a native metrics server is configured; the Python metrics exporter stays off.
+- With `use_native_engine=True`, the Python Router tracer still runs for live adapter traffic next to the native tracer.
 
 ## [3.1.0] - 2026-11-08
 
