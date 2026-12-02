@@ -291,6 +291,12 @@ class PostOffice:
             now_sec=now_sec,
         )
 
+    def end_native_egress(self, span_handle: int, ok: bool = True) -> None:
+        """Reports egress completion to the native engine for ``published[i].trace["span"]``."""
+        if self.native_engine is None:
+            raise RuntimeError("NativeEngine is not enabled on this PostOffice instance (pass use_native_engine=True).")
+        self.native_engine.end_egress(span_handle, ok)
+
     def subscribe(self, broker_name: str, topic: str, **kwargs) -> None:
         """
         Subscribes a specific broker to a topic.
