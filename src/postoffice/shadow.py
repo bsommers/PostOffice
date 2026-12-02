@@ -82,6 +82,25 @@ class _CaptureBrokerClient:
             on_confirm()
 
 
+def _strip_python_trace_headers(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copies Python egress entries without the ``trace_headers`` publish kwarg (Phase 12)."""
+    out: List[Dict[str, Any]] = []
+    for entry in entries:
+        kwargs = entry.get("kwargs")
+        if isinstance(kwargs, dict) and "trace_headers" in kwargs:
+            entry = {**entry, "kwargs": {k: v for k, v in kwargs.items() if k != "trace_headers"}}
+        out.append(entry)
+    return out
+
+
+def _strip_native_trace(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Copies native ``published`` entries without the ``trace`` sibling key (Phase 12)."""
+    return [
+        {k: v for k, v in entry.items() if k != "trace"} if isinstance(entry, dict) and "trace" in entry else entry
+        for entry in entries
+    ]
+
+
 def _normalize_dlq_list(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Normalizes JSON DLQ envelopes for cross-runtime structural comparison."""
     out: List[Dict[str, Any]] = []
@@ -301,6 +320,9 @@ class ShadowHarness:
             diffs.append(ShadowDiff(idx, "requeue", py_requeue[0], nat_out.get("requeue")))
 
         nat_egress = nat_out.get("published", [])
+        # Trace context is minted per engine (random span ids): ignore exactly the two carrier keys.
+        py_egress = _strip_python_trace_headers(py_egress)
+        nat_egress = _strip_native_trace(nat_egress)
         if py_egress != nat_egress:
             diffs.append(ShadowDiff(idx, "egress", py_egress, nat_egress))
 
