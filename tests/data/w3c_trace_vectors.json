@@ -36,7 +36,15 @@
     {"name": "non_ascii_value_invalid", "value": "a=é", "valid": false},
     {"name": "control_char_value_invalid", "value": "a=\u0001", "valid": false},
     {"name": "empty_member_invalid", "value": "a=1,,b=2", "valid": false},
-    {"name": "trailing_comma_invalid", "value": "a=1,", "valid": false}
+    {"name": "trailing_comma_invalid", "value": "a=1,", "valid": false},
+    {"name": "system_id_letter_start", "value": "a@b=1", "valid": true},
+    {"name": "system_id_letter_then_digits_and_symbols", "value": "a@b1_-*/=1", "valid": true},
+    {"name": "tenant_id_digit_start", "value": "1a@b=1", "valid": true},
+    {"name": "system_id_dash_start_invalid", "value": "a@-b=1", "valid": false},
+    {"name": "system_id_underscore_start_invalid", "value": "a@_x=1", "valid": false},
+    {"name": "system_id_star_start_invalid", "value": "a@*y=1", "valid": false},
+    {"name": "system_id_slash_start_invalid", "value": "a@/z=1", "valid": false},
+    {"name": "system_id_digit_start_invalid", "value": "a@1b=1", "valid": false}
   ],
   "sampler": [
     {"name": "mid_id_half_not_sampled", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "ratio": 0.5, "sampled": false},

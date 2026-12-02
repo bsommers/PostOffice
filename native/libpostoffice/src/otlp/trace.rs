@@ -158,7 +158,8 @@ fn valid_ts_key(k: &str) -> bool {
         }
     }
     match at {
-        Some(i) => i <= 241 && b.len() - i - 1 >= 1 && b.len() - i - 1 <= 14,
+        // W3C: the system id starts with a lowercase letter, then at most 13 key characters.
+        Some(i) => i <= 241 && b.len() - i - 1 <= 14 && b.get(i + 1).map_or(false, u8::is_ascii_lowercase),
         None => true,
     }
 }
