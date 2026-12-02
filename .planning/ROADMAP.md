@@ -72,7 +72,7 @@
 - [x] **Phase 9: Native Metrics Parity** - Native `/metrics` matches the Python metric set and `PostOffice` starts the native metrics server (completed 2026-11-17)
 - [x] **Phase 10: Python OTLP Metrics Export & Safety Gates** - Opt-in OTLP/HTTP metrics from the Python engine with bounded, non-blocking export (completed 2026-11-18)
 - [x] **Phase 11: Native OTLP Metrics Export** - Native engine exports the same metrics over OTLP/HTTP with no new Rust dependencies (completed 2026-11-20)
-- [ ] **Phase 12: Distributed Tracing & Context Propagation** - Per-message spans in both engines with W3C `traceparent` carried across every protocol hop
+- [x] **Phase 12: Distributed Tracing & Context Propagation** - Per-message spans in both engines with W3C `traceparent` carried across every protocol hop (completed 2026-12-02)
 - [ ] **Phase 13: OTLP Logs & DLQ Event Export** - Structured logs and DLQ events exported as OTLP logs correlated with trace IDs
 - [ ] **Phase 14: Control Plane Runtime Config & Route-Filter Validation** - Enable/configure OTel at runtime via signed ControlPlane events; reject invalid route filters at admin time
 
@@ -151,7 +151,7 @@ Plans:
   4. Messages with no `traceparent`, a malformed one, or an ingress protocol with no header carrier start a new trace and are still routed and acknowledged normally.
   5. Tracing is off by default, and a collector outage never blocks or drops routing (same gate as Phase 10).
 
-**Plans:** 9/9 plans executed
+**Plans:** 9/9 plans complete
 
 Plans:
 - [x] 12-09-PLAN.md
@@ -207,7 +207,7 @@ Plans:
 | 9. Native Metrics Parity | v3.2 | 4/4 | Complete    | 2026-11-17 |
 | 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 5/5 | Complete    | 2026-11-18 |
 | 11. Native OTLP Metrics Export | v3.2 | 8/8 | Complete    | 2026-11-20 |
-| 12. Distributed Tracing & Context Propagation | v3.2 | 9/9 | In Progress | - |
+| 12. Distributed Tracing & Context Propagation | v3.2 | 9/9 | Complete    | 2026-12-02 |
 | 13. OTLP Logs & DLQ Event Export | v3.2 | 0/TBD | Not started | - |
 | 14. Control Plane Runtime Config & Route-Filter Validation | v3.2 | 0/TBD | Not started | - |
 
