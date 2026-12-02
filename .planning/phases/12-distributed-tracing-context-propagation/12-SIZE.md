@@ -77,3 +77,50 @@ helper with `encode.rs`), the duplicated `kv` closure instantiation, and `parse_
 ## Decision
 
 Rule met; plans 12-05 and 12-06 may proceed. No escalation required.
+
+---
+
+# After plan 12-05 (recorded in 12-05-SUMMARY.md)
+
+`lib_delta_bytes` +89,152 B (`libpostoffice.so` stripped 1,027,672 B); the plan 12-05 route hooks cost +24,704 B.
+
+# After plan 12-06 (C ABI `po_engine_trace_end`, ctypes binding and facade; engine wiring all reachable)
+
+**Measured:** 2026-12-01, with everything native reachable: engine hooks, the `trace` key, the traces
+dropped family and the new ABI function.
+
+**Method:** `scripts/verify_edge_profile.py --output /datanapps/claude-tmp/po-tmp/po12-06-edge-report.json`
+with `CARGO_TARGET_DIR=/datanapps/cargo-target/po12-06-edge` (the tracked
+`docs/benchmarks/edge_profile_report.json`, the baseline JSON, the script, `Cargo.toml` and `Cargo.lock`
+were not touched). Same toolchain caveat as above: this machine builds with `rustc 1.100.1`, the baseline
+was recorded with `rustc 1.89.0`; plan 12-08 must re-measure on the pinned toolchain before the phase gate.
+
+| Quantity | After 12-02 | After 12-05 | After 12-06 |
+|----------|-------------|-------------|-------------|
+| `libpostoffice.so` stripped | 1,002,968 B | 1,027,672 B | 1,030,288 B |
+| `lib_delta_bytes` | +64,448 B | +89,152 B | **+91,768 B** |
+| worker stripped | 581,096 B | 581,720 B | 581,800 B |
+| `worker_delta_bytes` | -33,968 B | n/a | -33,264 B |
+| plan rule `lib_delta_bytes <= 118,784` | met | met | met (27,016 B of slack) |
+| hard limit 131,072 B | 66,624 B headroom | 41,920 B headroom | 39,304 B headroom |
+
+This plan cost +2,616 B (the function, `catch_unwind` wrapper and a poison-tolerant lock).
+
+| Gate | Result |
+|------|--------|
+| `size_gate` (`lib_delta_bytes` <= 131,072; worker <= 1,048,576) | passed |
+| `idle_rss_gate` | passed (13.8 MB, limit 64 MB) |
+| `loaded_rss_gate` | passed (37.36 MB, limit 128 MB) |
+| `throughput_gate` | passed (7,375.4 msg/s, target >= 1,000) |
+| `otlp_exercised_gate` | passed |
+| `all_gates_passed` | true |
+
+No reclaim step was needed, so nothing was trimmed and no limit, baseline, script, report, Cargo file,
+feature or profile was changed. Remaining trim candidates, if a later plan needs bytes (the two sibling
+plans left in the phase are 12-07 tests and 12-08 docs, so none are expected): the `route_core` hook
+closures, `push_u64` shared with `encode.rs`, the duplicated `kv` closure.
+
+## Decision
+
+Rule met; no escalation required. Plan 12-08 re-measures on the pinned toolchain and regenerates the
+tracked report.

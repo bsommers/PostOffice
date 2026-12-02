@@ -11,6 +11,7 @@ import unittest
 from postoffice.native import NativeEngine
 
 NATIVE_THREAD_NAME = "po-otlp-metrics"
+NATIVE_TRACES_THREAD_NAME = "po-otlp-traces"
 
 # The nine Phase 9 families (counter names without the ``_total`` suffix), exactly
 # the set /metrics must keep before the exporter starts.
@@ -70,8 +71,8 @@ def routed_engine(messages=1):
     return engine
 
 
-def native_otlp_threads():
-    """Number of live native exporter threads in this process."""
+def native_thread_count(name):
+    """Number of live native threads in this process whose kernel thread name is ``name``."""
     task_dirs = glob.glob("/proc/self/task/*/comm")
     if not os.path.isdir("/proc/self/task"):
         raise unittest.SkipTest("/proc/self/task is not available")
@@ -79,8 +80,18 @@ def native_otlp_threads():
     for path in task_dirs:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                if fh.read().strip() == NATIVE_THREAD_NAME:
+                if fh.read().strip() == name:
                     count += 1
         except OSError:
             continue  # thread exited between glob and open
     return count
+
+
+def native_otlp_threads():
+    """Number of live native metrics exporter threads in this process."""
+    return native_thread_count(NATIVE_THREAD_NAME)
+
+
+def native_trace_threads():
+    """Number of live native traces exporter threads in this process."""
+    return native_thread_count(NATIVE_TRACES_THREAD_NAME)
