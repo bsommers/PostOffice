@@ -211,6 +211,51 @@ fn histogram_metric(
     Some(out)
 }
 
+/// Counter points for a three-part key, one attribute per key part (non-inlined: one copy
+/// serves every family of this arity).
+#[inline(never)]
+fn points3<'a>(
+    map: &'a BTreeMap<(String, String, String), u64>,
+    names: [&'static str; 3],
+) -> Vec<Point<'a>> {
+    map.iter()
+        .map(|((a, b, c), n)| {
+            (
+                vec![
+                    (names[0], a.as_str()),
+                    (names[1], b.as_str()),
+                    (names[2], c.as_str()),
+                ],
+                *n as f64,
+            )
+        })
+        .collect()
+}
+
+/// Counter points for a two-part key.
+#[inline(never)]
+fn points2<'a>(
+    map: &'a BTreeMap<(String, String), u64>,
+    names: [&'static str; 2],
+) -> Vec<Point<'a>> {
+    map.iter()
+        .map(|((a, b), n)| {
+            (
+                vec![(names[0], a.as_str()), (names[1], b.as_str())],
+                *n as f64,
+            )
+        })
+        .collect()
+}
+
+/// Counter points for a single-part key.
+#[inline(never)]
+fn points1<'a>(map: &'a BTreeMap<String, u64>, name: &'static str) -> Vec<Point<'a>> {
+    map.iter()
+        .map(|(a, n)| (vec![(name, a.as_str())], *n as f64))
+        .collect()
+}
+
 /// Encodes an `ExportMetricsServiceRequest` as compact UTF-8 JSON; `None` when there is
 /// nothing to send. Never panics.
 pub fn encode_otlp_json(
@@ -223,123 +268,51 @@ pub fn encode_otlp_json(
     let mut metrics: Vec<String> = Vec::new();
 
     // Same order as `MetricsRegistry::render_prometheus`; the dropped family is last.
-    let routed: Vec<Point<'_>> = snap
-        .messages_routed
-        .iter()
-        .map(|((sb, tb, st), n)| {
-            (
-                vec![
-                    ("source_broker", sb.as_str()),
-                    ("target_broker", tb.as_str()),
-                    ("status", st.as_str()),
-                ],
-                *n as f64,
-            )
-        })
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_messages_routed_total",
-        &routed,
+        &points3(
+            &snap.messages_routed,
+            ["source_broker", "target_broker", "status"],
+        ),
         start_ns,
         now_unix_ns,
     ));
-
-    let errors: Vec<Point<'_>> = snap
-        .routing_errors
-        .iter()
-        .map(|((sb, err), n)| {
-            (
-                vec![("source_broker", sb.as_str()), ("error_type", err.as_str())],
-                *n as f64,
-            )
-        })
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_routing_errors_total",
-        &errors,
+        &points2(&snap.routing_errors, ["source_broker", "error_type"]),
         start_ns,
         now_unix_ns,
     ));
-
     metrics.extend(histogram_metric(
         "postoffice_routing_duration_seconds",
         &snap.routing_duration,
         start_ns,
         now_unix_ns,
     ));
-
-    let dlq: Vec<Point<'_>> = snap
-        .dlq_messages
-        .iter()
-        .map(|((sb, db, dt), n)| {
-            (
-                vec![
-                    ("source_broker", sb.as_str()),
-                    ("dlq_broker", db.as_str()),
-                    ("dlq_topic", dt.as_str()),
-                ],
-                *n as f64,
-            )
-        })
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_dlq_messages_total",
-        &dlq,
+        &points3(
+            &snap.dlq_messages,
+            ["source_broker", "dlq_broker", "dlq_topic"],
+        ),
         start_ns,
         now_unix_ns,
     ));
-
-    let refused: Vec<Point<'_>> = snap
-        .dlq_refused
-        .iter()
-        .map(|((sb, reason), n)| {
-            (
-                vec![("source_broker", sb.as_str()), ("reason", reason.as_str())],
-                *n as f64,
-            )
-        })
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_dlq_refused_total",
-        &refused,
+        &points2(&snap.dlq_refused, ["source_broker", "reason"]),
         start_ns,
         now_unix_ns,
     ));
-
-    let ingress: Vec<Point<'_>> = snap
-        .ingress
-        .iter()
-        .map(|((sb, rule, act), n)| {
-            (
-                vec![
-                    ("source_broker", sb.as_str()),
-                    ("rule", rule.as_str()),
-                    ("action", act.as_str()),
-                ],
-                *n as f64,
-            )
-        })
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_ingress_total",
-        &ingress,
+        &points3(&snap.ingress, ["source_broker", "rule", "action"]),
         start_ns,
         now_unix_ns,
     ));
-
-    let senders: Vec<Point<'_>> = snap
-        .sender_events
-        .iter()
-        .map(|((sb, cat), n)| {
-            (
-                vec![("source_broker", sb.as_str()), ("category", cat.as_str())],
-                *n as f64,
-            )
-        })
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_sender_events_total",
-        &senders,
+        &points2(&snap.sender_events, ["source_broker", "category"]),
         start_ns,
         now_unix_ns,
     ));
@@ -355,14 +328,9 @@ pub fn encode_otlp_json(
         now_unix_ns,
     ));
 
-    let control: Vec<Point<'_>> = snap
-        .control_events
-        .iter()
-        .map(|(res, n)| (vec![("result", res.as_str())], *n as f64))
-        .collect();
     metrics.extend(sum_metric(
         "postoffice_control_events_total",
-        &control,
+        &points1(&snap.control_events, "result"),
         start_ns,
         now_unix_ns,
     ));
