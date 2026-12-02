@@ -76,21 +76,8 @@ fn decode_hex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn push_u64(out: &mut String, mut v: u64) {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    for &b in &buf[i..] {
-        out.push(b as char);
-    }
+fn push_u64(out: &mut String, v: u64) {
+    let _ = std::fmt::Write::write_fmt(out, format_args!("{v}"));
 }
 
 // ---------------------------------------------------------------------------------------------
