@@ -383,17 +383,35 @@ po_status_t po_engine_start_metrics_server(
 po_status_t po_engine_stop_metrics_server(po_engine_t *engine);
 
 /**
- * Start / stop the native OTLP metrics exporter without a metrics server.
+ * Start / stop the native OTLP exporters (metrics, and traces when the OTEL_*
+ * environment configures a traces exporter) without a metrics server.
  *
- * Neither function takes configuration beyond the engine: the exporter is
+ * Neither function takes configuration beyond the engine: the exporters are
  * configured only from the OTEL_* environment. Both are idempotent and
  * start is a no-op (still PO_OK) when no OTLP endpoint is configured. The
- * exporter is also stopped automatically when the metrics server stops or
+ * exporters are also stopped automatically when the metrics server stops or
  * the engine is freed. A null engine yields PO_ERR_INVALID_ARGUMENT.
  * Additive: PO_ABI_VERSION is unchanged.
  */
 po_status_t po_engine_start_otlp_export(po_engine_t *engine);
 po_status_t po_engine_stop_otlp_export(po_engine_t *engine);
+
+/**
+ * Complete an open native egress span.
+ *
+ * When native tracing is active, each published[i] of a po_engine_route
+ * outcome carries a "trace" object whose "span" member is the handle to pass
+ * here once the host's publish is confirmed or has failed. status 1 is OK and
+ * 2 is ERROR; any other value is treated as ERROR. A zero (unsampled), unknown,
+ * evicted or already-ended handle, or an engine with no tracer installed, is a
+ * no-op returning PO_OK. A null engine yields PO_ERR_INVALID_ARGUMENT.
+ * Additive: PO_ABI_VERSION is unchanged.
+ */
+po_status_t po_engine_trace_end(
+    po_engine_t *engine,
+    uint64_t span_handle,
+    int32_t status
+);
 
 po_status_t po_engine_sync_redis(
     po_engine_t *engine,

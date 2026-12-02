@@ -411,6 +411,13 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.po_engine_stop_otlp_export.argtypes = [ctypes.c_void_p]
     lib.po_engine_stop_otlp_export.restype = ctypes.c_int
 
+    lib.po_engine_trace_end.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_int32,
+    ]
+    lib.po_engine_trace_end.restype = ctypes.c_int
+
     lib.po_engine_sync_redis.argtypes = [
         ctypes.c_void_p,
         PoSlice,
@@ -1132,6 +1139,18 @@ class NativeEngine:
         rc = self._lib.po_engine_stop_otlp_export(self._handle)
         if rc != PO_OK:
             raise RuntimeError(f"po_engine_stop_otlp_export failed ({rc})")
+
+    def end_egress(self, span_handle: int, ok: bool = True) -> None:
+        """Reports egress completion for ``published[i].trace["span"]`` (no-op for 0/unknown)."""
+        if (
+            isinstance(span_handle, bool)
+            or not isinstance(span_handle, int)
+            or not 0 <= span_handle < 2**64
+        ):
+            raise ValueError("span_handle must be an int in [0, 2**64)")
+        rc = self._lib.po_engine_trace_end(self._handle, span_handle, 1 if ok else 2)
+        if rc != PO_OK:
+            raise RuntimeError(f"po_engine_trace_end failed ({rc})")
 
     def sync_from_redis(
         self,

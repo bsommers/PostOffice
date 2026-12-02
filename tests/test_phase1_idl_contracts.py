@@ -168,6 +168,7 @@ class TestPhase1IdlContracts(unittest.TestCase):
             "po_codec_encode_confluent",
             "po_codec_decode_confluent",
             "po_dlq_fingerprint",
+            "po_engine_trace_end",
         ):
             self.assertIn(symbol, header_text, f"Missing C ABI symbol: {symbol}")
 
@@ -179,8 +180,10 @@ int verify_abi_signatures(void) {
     if (PO_ABI_VERSION != 1) return 1;
     po_slice_t slice = { (const uint8_t*)"sensors/temp", 12 };
     po_owned_buf_t out = { NULL, 0, 0 };
+    po_status_t (*trace_end)(po_engine_t *, uint64_t, int32_t) = po_engine_trace_end;
     (void)slice;
     (void)out;
+    (void)trace_end;
     return (int)PO_OK;
 }
 """

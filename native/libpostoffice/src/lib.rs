@@ -1347,7 +1347,7 @@ pub unsafe extern "C" fn po_engine_stop_metrics_server(engine: *mut PoEngineHand
     .unwrap_or(PoStatus::ErrInternal)
 }
 
-/// Starts the native OTLP metrics exporter from the `OTEL_*` environment.
+/// Starts the native OTLP exporters (metrics and traces) from the `OTEL_*` environment.
 /// Takes no configuration; idempotent; a no-op when no endpoint is configured.
 #[no_mangle]
 pub unsafe extern "C" fn po_engine_start_otlp_export(engine: *mut PoEngineHandle) -> PoStatus {
@@ -1362,7 +1362,7 @@ pub unsafe extern "C" fn po_engine_start_otlp_export(engine: *mut PoEngineHandle
     .unwrap_or(PoStatus::ErrInternal)
 }
 
-/// Stops the native OTLP metrics exporter (idempotent, bounded).
+/// Stops the native OTLP exporters (idempotent, bounded).
 #[no_mangle]
 pub unsafe extern "C" fn po_engine_stop_otlp_export(engine: *mut PoEngineHandle) -> PoStatus {
     catch_unwind(AssertUnwindSafe(|| {
@@ -1370,6 +1370,34 @@ pub unsafe extern "C" fn po_engine_stop_otlp_export(engine: *mut PoEngineHandle)
             return PoStatus::ErrInvalidArgument;
         }
         (*engine).0.stop_otlp_exporter();
+        PoStatus::Ok
+    }))
+    .unwrap_or(PoStatus::ErrInternal)
+}
+
+/// Completes the open native egress span `span_handle` (taken from `published[i].trace.span`):
+/// status 1 is OK, any other value is ERROR. Unknown, evicted, zero and repeated handles and an
+/// engine without a tracer are no-ops returning Ok. The recorder is cloned out under a short lock.
+#[no_mangle]
+pub unsafe extern "C" fn po_engine_trace_end(
+    engine: *mut PoEngineHandle,
+    span_handle: u64,
+    status: i32,
+) -> PoStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return PoStatus::ErrInvalidArgument;
+        }
+        let rec = (*engine)
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracer
+            .clone();
+        if let Some(r) = rec {
+            r.end_egress(span_handle, status == 1);
+        }
         PoStatus::Ok
     }))
     .unwrap_or(PoStatus::ErrInternal)
@@ -1762,5 +1790,145 @@ mod tests {
         assert!(t.add_route("$SYS/#", "\"sys\"", true).unwrap());
         assert_eq!(t.match_topic("sensors/temp"), vec!["\"r1\""]);
         assert_eq!(t.match_topic("$SYS/broker/load"), vec!["\"sys\""]);
+    }
+
+    // ---- po_engine_trace_end (plan 12-06) ----
+
+    use crate::otlp::trace::{AttrKey, AttrValue, SpanData, TraceRecorder};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    const TP: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    fn engine_ptr() -> *mut PoEngineHandle {
+        let mut e: *mut PoEngineHandle = ptr::null_mut();
+        assert_eq!(unsafe { po_engine_new(100, &mut e) }, PoStatus::Ok);
+        e
+    }
+
+    fn install(e: *mut PoEngineHandle, open_cap: usize) -> Arc<TraceRecorder> {
+        let rec = TraceRecorder::with_caps(1.0, Arc::new(AtomicU64::new(0)), 4096, open_cap);
+        unsafe { (*e).0.state.lock().unwrap().tracer = Some(Arc::clone(&rec)) };
+        rec
+    }
+
+    fn open_handles(rec: &Arc<TraceRecorder>, n: usize) -> Vec<u64> {
+        let mut m = rec.begin_message("src", "mqtt", "a/b", 5, Some(TP), None);
+        m.begin_route();
+        let hs = (0..n).map(|_| m.start_egress("r", "t", "kafka", "x", 5).0).collect();
+        m.finish();
+        hs
+    }
+
+    fn egress_spans(rec: &Arc<TraceRecorder>) -> Vec<SpanData> {
+        rec.drain(4096).into_iter().filter(|s| s.name == "egress").collect()
+    }
+
+    fn reason(s: &SpanData) -> Option<String> {
+        s.attrs.iter().find_map(|(k, v)| match (k, v) {
+            (AttrKey::Reason, AttrValue::Str(r)) => Some(r.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn trace_end_null_engine_is_invalid_argument() {
+        assert_eq!(
+            unsafe { po_engine_trace_end(ptr::null_mut(), 1, 1) },
+            PoStatus::ErrInvalidArgument
+        );
+    }
+
+    #[test]
+    fn trace_end_without_tracer_is_a_noop_ok() {
+        let e = engine_ptr();
+        for h in [0u64, 1, 42, u64::MAX] {
+            assert_eq!(unsafe { po_engine_trace_end(e, h, 1) }, PoStatus::Ok);
+        }
+        unsafe { po_engine_free(e) };
+    }
+
+    #[test]
+    fn trace_end_completes_ok_and_error_spans() {
+        let e = engine_ptr();
+        let rec = install(e, 4096);
+        let hs = open_handles(&rec, 5);
+        assert_eq!(rec.open_len(), 5);
+        let statuses = [1, 2, 0, -1, 99];
+        for (h, st) in hs.iter().zip(statuses) {
+            assert_eq!(unsafe { po_engine_trace_end(e, *h, st) }, PoStatus::Ok);
+        }
+        assert_eq!(rec.open_len(), 0);
+        let mut spans = egress_spans(&rec);
+        assert_eq!(spans.len(), 5);
+        spans.sort_by_key(|s| s.span_id);
+        let ok: Vec<_> = spans.iter().filter(|s| s.status == 1).collect();
+        let err: Vec<_> = spans.iter().filter(|s| s.status == 2).collect();
+        assert_eq!((ok.len(), err.len()), (1, 4));
+        assert!(reason(ok[0]).is_none());
+        for s in err {
+            assert_eq!(reason(s).as_deref(), Some("publish_failure"));
+        }
+        unsafe { po_engine_free(e) };
+    }
+
+    #[test]
+    fn trace_end_unknown_zero_repeated_and_evicted_handles_change_nothing() {
+        let e = engine_ptr();
+        let rec = install(e, 2);
+        let hs = open_handles(&rec, 3); // the first handle is evicted
+        let before = rec.ring_len();
+        for h in [0u64, 9_999, hs[0], u64::MAX] {
+            assert_eq!(unsafe { po_engine_trace_end(e, h, 1) }, PoStatus::Ok);
+        }
+        assert_eq!(rec.ring_len(), before);
+        assert_eq!(unsafe { po_engine_trace_end(e, hs[1], 1) }, PoStatus::Ok);
+        assert_eq!(unsafe { po_engine_trace_end(e, hs[1], 2) }, PoStatus::Ok);
+        assert_eq!(rec.ring_len(), before + 1);
+        unsafe { po_engine_free(e) };
+    }
+
+    #[test]
+    fn trace_end_concurrent_calls_on_distinct_handles_all_complete() {
+        let e = engine_ptr();
+        let rec = install(e, 4096);
+        let hs = open_handles(&rec, 64);
+        let addr = e as usize;
+        let threads: Vec<_> = hs
+            .chunks(16)
+            .map(|c| {
+                let c = c.to_vec();
+                std::thread::spawn(move || {
+                    for h in c {
+                        let st = unsafe { po_engine_trace_end(addr as *mut PoEngineHandle, h, 1) };
+                        assert_eq!(st, PoStatus::Ok);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(rec.open_len(), 0);
+        assert_eq!(egress_spans(&rec).len(), 64);
+        unsafe { po_engine_free(e) };
+    }
+
+    #[test]
+    fn trace_end_survives_poisoned_locks() {
+        let e = engine_ptr();
+        let rec = install(e, 4096);
+        let h = open_handles(&rec, 1)[0];
+        let r2 = Arc::clone(&rec);
+        let _ = std::thread::spawn(move || r2.poison_for_test()).join();
+        let addr = e as usize;
+        let _ = std::thread::spawn(move || {
+            let eng = unsafe { &*(addr as *mut PoEngineHandle) };
+            let _g = eng.0.state.lock().unwrap();
+            panic!("poison the engine state");
+        })
+        .join();
+        assert_eq!(unsafe { po_engine_trace_end(e, h, 1) }, PoStatus::Ok);
+        unsafe { po_engine_free(e) };
     }
 }
