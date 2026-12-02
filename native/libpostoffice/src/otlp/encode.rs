@@ -15,38 +15,70 @@ use crate::json::write_escaped_str;
 const CUMULATIVE: u8 = 2;
 const SCOPE_NAME: &str = "postoffice";
 
-/// Plain-data clone of the registry, taken under the state lock and encoded after the guard
-/// is released (D-05).
+/// One counter or gauge series: its label values in the family's key order, and the value.
+pub type Series = (Vec<String>, u64);
+
+/// Plain-data copy of the registry, taken under the state lock and encoded after the guard
+/// is released (D-05). Series are flat vectors in the registry's (sorted) key order, which
+/// keeps the std `BTreeMap` clone code out of the edge library.
 #[derive(Clone, Debug, Default)]
 pub struct MetricsSnapshot {
     pub start_unix_ns: u64,
-    pub routing_duration: BTreeMap<String, DurationHistogram>,
-    pub inflight: BTreeMap<String, i64>,
-    pub messages_routed: BTreeMap<(String, String, String), u64>,
-    pub routing_errors: BTreeMap<(String, String), u64>,
-    pub dlq_messages: BTreeMap<(String, String, String), u64>,
-    pub dlq_refused: BTreeMap<(String, String), u64>,
-    pub ingress: BTreeMap<(String, String, String), u64>,
-    pub sender_events: BTreeMap<(String, String), u64>,
-    pub control_events: BTreeMap<String, u64>,
+    pub routing_duration: Vec<(String, DurationHistogram)>,
+    /// Negative in-flight values are clamped to zero when captured.
+    pub inflight: Vec<Series>,
+    pub messages_routed: Vec<Series>,
+    pub routing_errors: Vec<Series>,
+    pub dlq_messages: Vec<Series>,
+    pub dlq_refused: Vec<Series>,
+    pub ingress: Vec<Series>,
+    pub sender_events: Vec<Series>,
+    pub control_events: Vec<Series>,
     /// Current `signal="traces"` drop count; `None` until the traces exporter has started.
     pub dropped_traces: Option<u64>,
 }
 
+#[inline(never)]
+fn series3(map: &BTreeMap<(String, String, String), u64>) -> Vec<Series> {
+    map.iter()
+        .map(|((a, b, c), n)| (vec![a.clone(), b.clone(), c.clone()], *n))
+        .collect()
+}
+
+#[inline(never)]
+fn series2(map: &BTreeMap<(String, String), u64>) -> Vec<Series> {
+    map.iter()
+        .map(|((a, b), n)| (vec![a.clone(), b.clone()], *n))
+        .collect()
+}
+
+#[inline(never)]
+fn series1(map: &BTreeMap<String, u64>) -> Vec<Series> {
+    map.iter().map(|(a, n)| (vec![a.clone()], *n)).collect()
+}
+
 impl MetricsSnapshot {
-    /// Plain clones only: no formatting, no allocation beyond the clones.
+    /// Plain copies only: no formatting, no allocation beyond the copies.
     pub fn capture(reg: &MetricsRegistry) -> MetricsSnapshot {
         MetricsSnapshot {
             start_unix_ns: reg.created_unix_ns,
-            routing_duration: reg.routing_duration.clone(),
-            inflight: reg.inflight.clone(),
-            messages_routed: reg.messages_routed.clone(),
-            routing_errors: reg.routing_errors.clone(),
-            dlq_messages: reg.dlq_messages.clone(),
-            dlq_refused: reg.dlq_refused.clone(),
-            ingress: reg.ingress.clone(),
-            sender_events: reg.sender_events.clone(),
-            control_events: reg.control_events.clone(),
+            routing_duration: reg
+                .routing_duration
+                .iter()
+                .map(|(k, h)| (k.clone(), h.clone()))
+                .collect(),
+            inflight: reg
+                .inflight
+                .iter()
+                .map(|(k, n)| (vec![k.clone()], (*n).max(0) as u64))
+                .collect(),
+            messages_routed: series3(&reg.messages_routed),
+            routing_errors: series2(&reg.routing_errors),
+            dlq_messages: series3(&reg.dlq_messages),
+            dlq_refused: series2(&reg.dlq_refused),
+            ingress: series3(&reg.ingress),
+            sender_events: series2(&reg.sender_events),
+            control_events: series1(&reg.control_events),
             dropped_traces: reg
                 .otel_dropped_traces
                 .as_ref()
@@ -166,11 +198,11 @@ fn gauge_metric(out: &mut String, name: &str, points: &[Point<'_>], now_ns: u64)
 fn histogram_metric(
     out: &mut String,
     name: &str,
-    hists: &BTreeMap<String, DurationHistogram>,
+    hists: &[(String, DurationHistogram)],
     start_ns: u64,
     now_ns: u64,
 ) {
-    if !hists.values().any(|h| h.sum().is_finite()) {
+    if !hists.iter().any(|(_, h)| h.sum().is_finite()) {
         return;
     }
     begin_metric(out, name);
@@ -215,48 +247,21 @@ fn histogram_metric(
     out.push_str("]}}");
 }
 
-/// Counter points for a three-part key, one attribute per key part (non-inlined: one copy
-/// serves every family of this arity).
+/// Points of one family: each series' label values paired with the family's attribute names
+/// (non-inlined: one copy serves every family).
 #[inline(never)]
-fn points3<'a>(
-    map: &'a BTreeMap<(String, String, String), u64>,
-    names: [&'static str; 3],
-) -> Vec<Point<'a>> {
-    map.iter()
-        .map(|((a, b, c), n)| {
+fn points<'a>(rows: &'a [Series], names: &[&'static str]) -> Vec<Point<'a>> {
+    rows.iter()
+        .map(|(labels, n)| {
             (
-                vec![
-                    (names[0], a.as_str()),
-                    (names[1], b.as_str()),
-                    (names[2], c.as_str()),
-                ],
+                names
+                    .iter()
+                    .zip(labels)
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect(),
                 *n as f64,
             )
         })
-        .collect()
-}
-
-/// Counter points for a two-part key.
-#[inline(never)]
-fn points2<'a>(
-    map: &'a BTreeMap<(String, String), u64>,
-    names: [&'static str; 2],
-) -> Vec<Point<'a>> {
-    map.iter()
-        .map(|((a, b), n)| {
-            (
-                vec![(names[0], a.as_str()), (names[1], b.as_str())],
-                *n as f64,
-            )
-        })
-        .collect()
-}
-
-/// Counter points for a single-part key.
-#[inline(never)]
-fn points1<'a>(map: &'a BTreeMap<String, u64>, name: &'static str) -> Vec<Point<'a>> {
-    map.iter()
-        .map(|(a, n)| (vec![(name, a.as_str())], *n as f64))
         .collect()
 }
 
@@ -276,9 +281,9 @@ pub fn encode_otlp_json(
     sum_metric(
         m,
         "postoffice_messages_routed_total",
-        &points3(
+        &points(
             &snap.messages_routed,
-            ["source_broker", "target_broker", "status"],
+            &["source_broker", "target_broker", "status"],
         ),
         start_ns,
         now_unix_ns,
@@ -286,7 +291,7 @@ pub fn encode_otlp_json(
     sum_metric(
         m,
         "postoffice_routing_errors_total",
-        &points2(&snap.routing_errors, ["source_broker", "error_type"]),
+        &points(&snap.routing_errors, &["source_broker", "error_type"]),
         start_ns,
         now_unix_ns,
     );
@@ -300,9 +305,9 @@ pub fn encode_otlp_json(
     sum_metric(
         m,
         "postoffice_dlq_messages_total",
-        &points3(
+        &points(
             &snap.dlq_messages,
-            ["source_broker", "dlq_broker", "dlq_topic"],
+            &["source_broker", "dlq_broker", "dlq_topic"],
         ),
         start_ns,
         now_unix_ns,
@@ -310,36 +315,36 @@ pub fn encode_otlp_json(
     sum_metric(
         m,
         "postoffice_dlq_refused_total",
-        &points2(&snap.dlq_refused, ["source_broker", "reason"]),
+        &points(&snap.dlq_refused, &["source_broker", "reason"]),
         start_ns,
         now_unix_ns,
     );
     sum_metric(
         m,
         "postoffice_ingress_total",
-        &points3(&snap.ingress, ["source_broker", "rule", "action"]),
+        &points(&snap.ingress, &["source_broker", "rule", "action"]),
         start_ns,
         now_unix_ns,
     );
     sum_metric(
         m,
         "postoffice_sender_events_total",
-        &points2(&snap.sender_events, ["source_broker", "category"]),
+        &points(&snap.sender_events, &["source_broker", "category"]),
         start_ns,
         now_unix_ns,
     );
 
-    let inflight: Vec<Point<'_>> = snap
-        .inflight
-        .iter()
-        .map(|(sb, n)| (vec![("source_broker", sb.as_str())], (*n).max(0) as f64))
-        .collect();
-    gauge_metric(m, "postoffice_inflight_messages", &inflight, now_unix_ns);
+    gauge_metric(
+        m,
+        "postoffice_inflight_messages",
+        &points(&snap.inflight, &["source_broker"]),
+        now_unix_ns,
+    );
 
     sum_metric(
         m,
         "postoffice_control_events_total",
-        &points1(&snap.control_events, "result"),
+        &points(&snap.control_events, &["result"]),
         start_ns,
         now_unix_ns,
     );
@@ -493,7 +498,7 @@ mod tests {
         let mut snap = MetricsSnapshot::default();
         snap.start_unix_ns = 50; // later than now: must be clamped
         snap.messages_routed
-            .insert(("a\"b".into(), "t".into(), "success".into()), 3);
+            .push((vec!["a\"b".into(), "t".into(), "success".into()], 3));
         let body = encode_otlp_json(&snap, &res(), 20, None).expect("payload");
         let text = String::from_utf8(body).unwrap();
         assert!(parse_json(&text).is_ok(), "invalid json: {text}");
