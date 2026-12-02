@@ -11,11 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::codec::{dlq_fingerprint, CodecRegistry};
 use crate::firewall::{Action, Firewall, MessageContext, TokenBucket};
 use crate::governor::MemoryGovernor;
-use crate::json::{parse_json, scan_json, JsonValue};
+use crate::json::{parse_json, scan_json, write_escaped_str, JsonValue};
 use crate::otlp::config::{print_warnings, OtlpConfig};
 use crate::otlp::trace::{MessageTrace, TraceRecorder, TraceSettings};
 use crate::otlp::{ExporterHandle, OtlpOptions};
-use crate::signing::{escape_str_inner, extract_envelope, validate_action_json, HmacSigner};
+use crate::signing::{extract_envelope, validate_action_json, HmacSigner};
 use crate::trie::TopicTrie;
 
 const BASE64_CHARS: &[u8; 64] =
@@ -443,140 +443,228 @@ impl MetricsRegistry {
 
     pub fn render_prometheus(&self) -> String {
         let mut out = String::new();
-        out.push_str("# HELP postoffice_messages_routed_total Total number of messages routed through PostOffice\n");
-        out.push_str("# TYPE postoffice_messages_routed_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_messages_routed_total",
+            "Total number of messages routed through PostOffice",
+            "counter",
+        );
         for ((sb, tb, st), count) in &self.messages_routed {
-            out.push_str(&format!(
-                "postoffice_messages_routed_total{{source_broker=\"{}\",status=\"{}\",target_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(sb),
-                escape_str_inner(st),
-                escape_str_inner(tb),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_messages_routed_total",
+                &[("source_broker", sb), ("status", st), ("target_broker", tb)],
+                *count,
+            );
         }
 
-        out.push_str("# HELP postoffice_routing_errors_total Total number of routing and delivery errors encountered\n");
-        out.push_str("# TYPE postoffice_routing_errors_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_routing_errors_total",
+            "Total number of routing and delivery errors encountered",
+            "counter",
+        );
         for ((sb, err), count) in &self.routing_errors {
-            out.push_str(&format!(
-                "postoffice_routing_errors_total{{error_type=\"{}\",source_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(err),
-                escape_str_inner(sb),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_routing_errors_total",
+                &[("error_type", err), ("source_broker", sb)],
+                *count,
+            );
         }
 
-        out.push_str("# HELP postoffice_routing_duration_seconds Time taken in seconds to route a message from ingress to egress dispatch\n");
-        out.push_str("# TYPE postoffice_routing_duration_seconds histogram\n");
+        prom_header(
+            &mut out,
+            "postoffice_routing_duration_seconds",
+            "Time taken in seconds to route a message from ingress to egress dispatch",
+            "histogram",
+        );
         for (sb, h) in &self.routing_duration {
-            let esc = escape_str_inner(sb);
             let mut cumulative: u64 = 0;
             for (i, le) in DURATION_BUCKET_LABELS.iter().enumerate() {
                 cumulative += h.buckets[i];
-                out.push_str(&format!(
-                    "postoffice_routing_duration_seconds_bucket{{le=\"{}\",source_broker=\"{}\"}} {}.0\n",
-                    le, esc, cumulative
-                ));
+                prom_int(
+                    &mut out,
+                    "postoffice_routing_duration_seconds_bucket",
+                    &[("le", le), ("source_broker", sb)],
+                    cumulative,
+                );
             }
-            out.push_str(&format!(
-                "postoffice_routing_duration_seconds_bucket{{le=\"+Inf\",source_broker=\"{}\"}} {}.0\n",
-                esc, h.count
-            ));
-            out.push_str(&format!(
-                "postoffice_routing_duration_seconds_count{{source_broker=\"{}\"}} {}.0\n",
-                esc, h.count
-            ));
-            out.push_str(&format!(
-                "postoffice_routing_duration_seconds_sum{{source_broker=\"{}\"}} {:?}\n",
-                esc, h.sum
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_routing_duration_seconds_bucket",
+                &[("le", "+Inf"), ("source_broker", sb)],
+                h.count,
+            );
+            prom_int(
+                &mut out,
+                "postoffice_routing_duration_seconds_count",
+                &[("source_broker", sb)],
+                h.count,
+            );
+            prom_head(
+                &mut out,
+                "postoffice_routing_duration_seconds_sum",
+                &[("source_broker", sb)],
+            );
+            out.push_str(&format!("{:?}\n", h.sum));
         }
 
-        out.push_str("# HELP postoffice_dlq_messages_total Total number of messages routed to a Dead Letter Queue\n");
-        out.push_str("# TYPE postoffice_dlq_messages_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_dlq_messages_total",
+            "Total number of messages routed to a Dead Letter Queue",
+            "counter",
+        );
         for ((sb, db, dt), count) in &self.dlq_messages {
-            out.push_str(&format!(
-                "postoffice_dlq_messages_total{{dlq_broker=\"{}\",dlq_topic=\"{}\",source_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(db),
-                escape_str_inner(dt),
-                escape_str_inner(sb),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_dlq_messages_total",
+                &[("dlq_broker", db), ("dlq_topic", dt), ("source_broker", sb)],
+                *count,
+            );
         }
 
-        out.push_str("# HELP postoffice_dlq_refused_total Total number of Dead Letter Queue writes refused by the DLQ budget\n");
-        out.push_str("# TYPE postoffice_dlq_refused_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_dlq_refused_total",
+            "Total number of Dead Letter Queue writes refused by the DLQ budget",
+            "counter",
+        );
         for ((sb, reason), count) in &self.dlq_refused {
-            out.push_str(&format!(
-                "postoffice_dlq_refused_total{{reason=\"{}\",source_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(reason),
-                escape_str_inner(sb),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_dlq_refused_total",
+                &[("reason", reason), ("source_broker", sb)],
+                *count,
+            );
         }
 
-        out.push_str("# HELP postoffice_ingress_total Messages stopped by the ingress firewall\n");
-        out.push_str("# TYPE postoffice_ingress_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_ingress_total",
+            "Messages stopped by the ingress firewall",
+            "counter",
+        );
         for ((sb, rule, act), count) in &self.ingress {
-            out.push_str(&format!(
-                "postoffice_ingress_total{{action=\"{}\",rule=\"{}\",source_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(act),
-                escape_str_inner(rule),
-                escape_str_inner(sb),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_ingress_total",
+                &[("action", act), ("rule", rule), ("source_broker", sb)],
+                *count,
+            );
         }
 
-        out.push_str("# HELP postoffice_sender_events_total Problem events attributed to senders, by category (per-sender detail: sender_report)\n");
-        out.push_str("# TYPE postoffice_sender_events_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_sender_events_total",
+            "Problem events attributed to senders, by category (per-sender detail: sender_report)",
+            "counter",
+        );
         for ((sb, cat), count) in &self.sender_events {
-            out.push_str(&format!(
-                "postoffice_sender_events_total{{category=\"{}\",source_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(cat),
-                escape_str_inner(sb),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_sender_events_total",
+                &[("category", cat), ("source_broker", sb)],
+                *count,
+            );
         }
 
-        out.push_str("# HELP postoffice_inflight_messages Messages accepted from a source and not yet acknowledged or negatively acknowledged\n");
-        out.push_str("# TYPE postoffice_inflight_messages gauge\n");
+        prom_header(
+            &mut out,
+            "postoffice_inflight_messages",
+            "Messages accepted from a source and not yet acknowledged or negatively acknowledged",
+            "gauge",
+        );
         for (sb, n) in &self.inflight {
-            out.push_str(&format!(
-                "postoffice_inflight_messages{{source_broker=\"{}\"}} {}.0\n",
-                escape_str_inner(sb),
-                (*n).max(0)
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_inflight_messages",
+                &[("source_broker", sb)],
+                (*n).max(0) as u64,
+            );
         }
 
-        out.push_str("# HELP postoffice_control_events_total Control Plane events and state entries seen by a Data Plane worker, by outcome\n");
-        out.push_str("# TYPE postoffice_control_events_total counter\n");
+        prom_header(
+            &mut out,
+            "postoffice_control_events_total",
+            "Control Plane events and state entries seen by a Data Plane worker, by outcome",
+            "counter",
+        );
         for (res, count) in &self.control_events {
-            out.push_str(&format!(
-                "postoffice_control_events_total{{result=\"{}\"}} {}.0\n",
-                escape_str_inner(res),
-                count
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_control_events_total",
+                &[("result", res)],
+                *count,
+            );
         }
 
         if self.otel_dropped.is_some() || self.otel_dropped_traces.is_some() {
-            out.push_str("# HELP postoffice_otel_dropped_total Telemetry export items (batches or spans) dropped before delivery, by signal\n");
-            out.push_str("# TYPE postoffice_otel_dropped_total counter\n");
+            prom_header(
+                &mut out,
+                "postoffice_otel_dropped_total",
+                "Telemetry export items (batches or spans) dropped before delivery, by signal",
+                "counter",
+            );
         }
         if let Some(dropped) = &self.otel_dropped {
-            out.push_str(&format!(
-                "postoffice_otel_dropped_total{{signal=\"metrics\"}} {}.0\n",
-                dropped.load(Ordering::Relaxed)
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_otel_dropped_total",
+                &[("signal", "metrics")],
+                dropped.load(Ordering::Relaxed),
+            );
         }
         if let Some(dropped) = &self.otel_dropped_traces {
-            out.push_str(&format!(
-                "postoffice_otel_dropped_total{{signal=\"traces\"}} {}.0\n",
-                dropped.load(Ordering::Relaxed)
-            ));
+            prom_int(
+                &mut out,
+                "postoffice_otel_dropped_total",
+                &[("signal", "traces")],
+                dropped.load(Ordering::Relaxed),
+            );
         }
 
         out
     }
+}
+
+/// Appends the `# HELP` and `# TYPE` lines of one family.
+#[inline(never)]
+fn prom_header(out: &mut String, name: &str, help: &str, kind: &str) {
+    out.push_str("# HELP ");
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(help);
+    out.push_str("\n# TYPE ");
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(kind);
+    out.push('\n');
+}
+
+/// Appends `name{k="v",..} ` with escaped label values (labels in the order given).
+#[inline(never)]
+fn prom_head(out: &mut String, name: &str, labels: &[(&str, &str)]) {
+    out.push_str(name);
+    out.push('{');
+    for (i, (k, v)) in labels.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        write_escaped_str(out, v);
+    }
+    out.push_str("} ");
+}
+
+/// Appends one sample line whose integer value is rendered with a trailing `.0`.
+#[inline(never)]
+fn prom_int(out: &mut String, name: &str, labels: &[(&str, &str)], value: u64) {
+    prom_head(out, name, labels);
+    out.push_str(&value.to_string());
+    out.push_str(".0\n");
 }
 
 #[derive(Clone, Debug)]
