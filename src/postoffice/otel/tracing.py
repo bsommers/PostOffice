@@ -34,7 +34,7 @@ _SAMPLER_SPACE = 72057594037927936.0  # 2**56
 _TRACEPARENT_RE = re.compile(r"([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})")
 _TS_KEY_SIMPLE_RE = re.compile(r"[a-z0-9][a-z0-9_\-*/]{0,255}")
 _TS_KEY_TENANT_RE = re.compile(r"[a-z0-9][a-z0-9_\-*/]{0,240}")
-_TS_KEY_SYSTEM_RE = re.compile(r"[a-z0-9][a-z0-9_\-*/]{0,13}")
+_TS_KEY_SYSTEM_RE = re.compile(r"[a-z][a-z0-9_\-*/]{0,13}")
 _TS_VALUE_RE = re.compile(r"[\x20-\x2b\x2d-\x3c\x3e-\x7e]{1,256}")
 
 _MESSAGING_SYSTEMS = {

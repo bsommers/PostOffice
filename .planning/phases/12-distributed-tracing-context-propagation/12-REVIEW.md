@@ -126,3 +126,24 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 _Reviewed: 2026-12-02_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
+
+---
+
+## Fixes applied
+
+Applied 2026-12-02 (WR-01, WR-02, WR-04; info items not in scope; WR-03 not changed by decision).
+
+- **WR-01 fixed** (`e3928dd`): egress handles come from a process-wide `NEXT_HANDLE` counter, taken under the recorder lock so each open table
+  stays sorted. A handle from a previous recorder is now an unknown handle (no-op). Test: `handles_are_unique_across_recorders_so_a_stale_handle_is_a_noop`.
+  Tests that pinned handles to 1, 2, 3 now assert increasing, non-zero handles.
+- **WR-02 fixed** (`d3b857c`): an open egress span older than 5 minutes (`OPEN_MAX_AGE_NS`) is reaped on every exporter flush tick
+  (`TraceRecorder::reap_open`), and cap eviction ends the oldest the same way: status UNSET, `postoffice.reason` `unfinished`, exported through
+  the ring. Only a ring overflow counts as a drop, so the dropped metric no longer climbs for unconfirmed spans; a late `po_engine_trace_end`
+  is a no-op. Tests: `aged_open_egress_spans_are_reaped_and_exported_as_unfinished`, the updated eviction test and
+  `the_flush_tick_reaps_aged_open_egress_spans_and_exports_them_unfinished` (worker tick). User guide and 12-CONTRACT.md updated. A trim in
+  `parse_endpoint` (one shared `format!`, same text) keeps the 1.90.0 library under the size rule; see 12-SIZE.md.
+- **WR-03 not changed** (decision: ParentBased sampling is the C5 contract): `3625f8d` documents in the user guide sampling section that an
+  incoming sampled flag is honored even with `always_off` or a ratio of 0.
+- **WR-04 fixed** (`3bb352e`): Rust and Python both require the tracestate system id to start with `[a-z]` (W3C `lcalpha`; Python accepted a
+  digit, Rust accepted any key character). Shared vectors added to `tests/data/w3c_trace_vectors.json`, exercised by both suites.
+
