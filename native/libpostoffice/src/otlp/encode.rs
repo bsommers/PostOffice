@@ -6,46 +6,69 @@
 //! `encode_otlp_json`, after the lock has been released (D-05).
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
-use crate::engine::{DurationHistogram, MetricsRegistry, DURATION_BUCKET_BOUNDS};
+use crate::engine::{CounterKey, DurationHistogram, MetricsRegistry, DURATION_BUCKET_BOUNDS};
 use crate::json::write_escaped_str;
 
 /// `AGGREGATION_TEMPORALITY_CUMULATIVE`.
 const CUMULATIVE: u8 = 2;
 const SCOPE_NAME: &str = "postoffice";
 
-/// Plain-data clone of the registry, taken under the state lock and encoded after the guard
-/// is released (D-05).
+/// One counter or gauge series: its label values in the family's key order, and the value.
+pub type Series = (Vec<String>, u64);
+
+/// Plain-data copy of the registry, taken under the state lock and encoded after the guard
+/// is released (D-05). Series are flat vectors in the registry's (sorted) key order, which
+/// keeps the std `BTreeMap` clone code out of the edge library.
 #[derive(Clone, Debug, Default)]
 pub struct MetricsSnapshot {
     pub start_unix_ns: u64,
-    pub routing_duration: BTreeMap<String, DurationHistogram>,
-    pub inflight: BTreeMap<String, i64>,
-    pub messages_routed: BTreeMap<(String, String, String), u64>,
-    pub routing_errors: BTreeMap<(String, String), u64>,
-    pub dlq_messages: BTreeMap<(String, String, String), u64>,
-    pub dlq_refused: BTreeMap<(String, String), u64>,
-    pub ingress: BTreeMap<(String, String, String), u64>,
-    pub sender_events: BTreeMap<(String, String), u64>,
-    pub control_events: BTreeMap<String, u64>,
+    pub routing_duration: Vec<(String, DurationHistogram)>,
+    /// Negative in-flight values are clamped to zero when captured.
+    pub inflight: Vec<Series>,
+    pub messages_routed: Vec<Series>,
+    pub routing_errors: Vec<Series>,
+    pub dlq_messages: Vec<Series>,
+    pub dlq_refused: Vec<Series>,
+    pub ingress: Vec<Series>,
+    pub sender_events: Vec<Series>,
+    pub control_events: Vec<Series>,
     /// Current `signal="traces"` drop count; `None` until the traces exporter has started.
     pub dropped_traces: Option<u64>,
 }
 
+/// Series of one counter family; all label values are copied (the family's attribute names
+/// pick the ones in use, so padding is ignored when encoding).
+#[inline(never)]
+fn series(map: &BTreeMap<CounterKey, u64>) -> Vec<Series> {
+    map.iter()
+        .map(|((a, b, c), n)| (vec![a.clone(), b.clone(), c.clone()], *n))
+        .collect()
+}
+
 impl MetricsSnapshot {
-    /// Plain clones only: no formatting, no allocation beyond the clones.
+    /// Plain copies only: no formatting, no allocation beyond the copies.
     pub fn capture(reg: &MetricsRegistry) -> MetricsSnapshot {
         MetricsSnapshot {
             start_unix_ns: reg.created_unix_ns,
-            routing_duration: reg.routing_duration.clone(),
-            inflight: reg.inflight.clone(),
-            messages_routed: reg.messages_routed.clone(),
-            routing_errors: reg.routing_errors.clone(),
-            dlq_messages: reg.dlq_messages.clone(),
-            dlq_refused: reg.dlq_refused.clone(),
-            ingress: reg.ingress.clone(),
-            sender_events: reg.sender_events.clone(),
-            control_events: reg.control_events.clone(),
+            routing_duration: reg
+                .routing_duration
+                .iter()
+                .map(|(k, h)| (k.clone(), h.clone()))
+                .collect(),
+            inflight: reg
+                .inflight
+                .iter()
+                .map(|(k, n)| (vec![k.clone()], (*n).max(0) as u64))
+                .collect(),
+            messages_routed: series(&reg.messages_routed),
+            routing_errors: series(&reg.routing_errors),
+            dlq_messages: series(&reg.dlq_messages),
+            dlq_refused: series(&reg.dlq_refused),
+            ingress: series(&reg.ingress),
+            sender_events: series(&reg.sender_events),
+            control_events: series(&reg.control_events),
             dropped_traces: reg
                 .otel_dropped_traces
                 .as_ref()
@@ -80,135 +103,156 @@ fn push_attributes(out: &mut String, pairs: &[(&str, &str)]) {
     out.push(']');
 }
 
-/// Appends a finite float as a JSON number (`{:?}` keeps a `.0`); returns false and appends
-/// nothing when the value is not finite.
-fn push_f64(out: &mut String, v: f64) -> bool {
-    if !v.is_finite() {
-        return false;
-    }
-    out.push_str(&format!("{v:?}"));
-    true
+/// Appends a finite float as a JSON number (`{:?}` keeps a `.0`). Callers check finiteness.
+fn push_f64(out: &mut String, v: f64) {
+    let _ = write!(out, "{v:?}");
 }
 
 /// Appends an int64 as a quoted decimal string.
 fn push_u64_string(out: &mut String, v: u64) {
-    out.push('"');
-    out.push_str(&v.to_string());
-    out.push('"');
+    let _ = write!(out, "\"{v}\"");
 }
 
-/// A cumulative monotonic Sum metric, or `None` when no point has a finite value.
-fn sum_metric(name: &str, points: &[Point<'_>], start_ns: u64, now_ns: u64) -> Option<String> {
-    let finite: Vec<&Point<'_>> = points.iter().filter(|p| p.1.is_finite()).collect();
-    if finite.is_empty() {
-        return None;
+/// Starts a metric object inside the metrics buffer: a separating comma unless it is the first,
+/// then `{"name":<name>` (the caller appends the kind and closes the object).
+fn begin_metric(out: &mut String, name: &str) {
+    if !out.is_empty() {
+        out.push(',');
     }
-    let mut out = String::new();
     out.push_str("{\"name\":");
-    push_string_value(&mut out, name);
-    out.push_str(",\"sum\":{\"aggregationTemporality\":");
-    out.push_str(&CUMULATIVE.to_string());
+    push_string_value(out, name);
+}
+
+/// Appends `,<aggregationTemporality>` for a cumulative metric.
+fn push_cumulative(out: &mut String) {
+    out.push_str("\"aggregationTemporality\":");
+    out.push((b'0' + CUMULATIVE) as char);
+}
+
+/// A cumulative monotonic Sum metric; nothing is written when no point has a finite value.
+fn sum_metric(out: &mut String, name: &str, points: &[Point<'_>], start_ns: u64, now_ns: u64) {
+    if !points.iter().any(|p| p.1.is_finite()) {
+        return;
+    }
+    begin_metric(out, name);
+    out.push_str(",\"sum\":{");
+    push_cumulative(out);
     out.push_str(",\"isMonotonic\":true,\"dataPoints\":[");
-    for (i, (attrs, value)) in finite.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for (attrs, value) in points.iter().filter(|p| p.1.is_finite()) {
+        if !first {
             out.push(',');
         }
+        first = false;
         out.push_str("{\"attributes\":");
-        push_attributes(&mut out, attrs);
+        push_attributes(out, attrs);
         out.push_str(",\"startTimeUnixNano\":");
-        push_u64_string(&mut out, start_ns);
+        push_u64_string(out, start_ns);
         out.push_str(",\"timeUnixNano\":");
-        push_u64_string(&mut out, now_ns);
+        push_u64_string(out, now_ns);
         out.push_str(",\"asDouble\":");
-        push_f64(&mut out, *value);
+        push_f64(out, *value);
         out.push('}');
     }
     out.push_str("]}}");
-    Some(out)
 }
 
-/// A Gauge metric (points carry no start time), or `None` when no point has a finite value.
-fn gauge_metric(name: &str, points: &[Point<'_>], now_ns: u64) -> Option<String> {
-    let finite: Vec<&Point<'_>> = points.iter().filter(|p| p.1.is_finite()).collect();
-    if finite.is_empty() {
-        return None;
+/// A Gauge metric (points carry no start time); nothing is written when no point has a finite
+/// value.
+fn gauge_metric(out: &mut String, name: &str, points: &[Point<'_>], now_ns: u64) {
+    if !points.iter().any(|p| p.1.is_finite()) {
+        return;
     }
-    let mut out = String::new();
-    out.push_str("{\"name\":");
-    push_string_value(&mut out, name);
+    begin_metric(out, name);
     out.push_str(",\"gauge\":{\"dataPoints\":[");
-    for (i, (attrs, value)) in finite.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for (attrs, value) in points.iter().filter(|p| p.1.is_finite()) {
+        if !first {
             out.push(',');
         }
+        first = false;
         out.push_str("{\"attributes\":");
-        push_attributes(&mut out, attrs);
+        push_attributes(out, attrs);
         out.push_str(",\"timeUnixNano\":");
-        push_u64_string(&mut out, now_ns);
+        push_u64_string(out, now_ns);
         out.push_str(",\"asDouble\":");
-        push_f64(&mut out, *value);
+        push_f64(out, *value);
         out.push('}');
     }
     out.push_str("]}}");
-    Some(out)
 }
 
-/// A cumulative Histogram metric (one point per `source_broker`), or `None` when no point
-/// has a finite sum. Counts are per bucket (not cumulative): 14 finite buckets plus the
+/// A cumulative Histogram metric (one point per `source_broker`); nothing is written when no
+/// point has a finite sum. Counts are per bucket (not cumulative): 14 finite buckets plus the
 /// overflow bucket `count - sum(finite)`.
 fn histogram_metric(
+    out: &mut String,
     name: &str,
-    hists: &BTreeMap<String, DurationHistogram>,
+    hists: &[(String, DurationHistogram)],
     start_ns: u64,
     now_ns: u64,
-) -> Option<String> {
-    let mut points: Vec<String> = Vec::new();
-    for (sb, h) in hists {
-        let mut p = String::new();
-        p.push_str("{\"attributes\":");
-        push_attributes(&mut p, &[("source_broker", sb.as_str())]);
-        p.push_str(",\"startTimeUnixNano\":");
-        push_u64_string(&mut p, start_ns);
-        p.push_str(",\"timeUnixNano\":");
-        push_u64_string(&mut p, now_ns);
-        p.push_str(",\"count\":");
-        push_u64_string(&mut p, h.count());
-        p.push_str(",\"sum\":");
-        if !push_f64(&mut p, h.sum()) {
-            continue;
+) {
+    if !hists.iter().any(|(_, h)| h.sum().is_finite()) {
+        return;
+    }
+    begin_metric(out, name);
+    out.push_str(",\"histogram\":{");
+    push_cumulative(out);
+    out.push_str(",\"dataPoints\":[");
+    let mut first = true;
+    for (sb, h) in hists.iter().filter(|(_, h)| h.sum().is_finite()) {
+        if !first {
+            out.push(',');
         }
-        p.push_str(",\"bucketCounts\":[");
+        first = false;
+        out.push_str("{\"attributes\":");
+        push_attributes(out, &[("source_broker", sb.as_str())]);
+        out.push_str(",\"startTimeUnixNano\":");
+        push_u64_string(out, start_ns);
+        out.push_str(",\"timeUnixNano\":");
+        push_u64_string(out, now_ns);
+        out.push_str(",\"count\":");
+        push_u64_string(out, h.count());
+        out.push_str(",\"sum\":");
+        push_f64(out, h.sum());
+        out.push_str(",\"bucketCounts\":[");
         let finite_total = h
             .bucket_counts()
             .iter()
             .fold(0u64, |acc, c| acc.saturating_add(*c));
         for c in h.bucket_counts() {
-            push_u64_string(&mut p, *c);
-            p.push(',');
+            push_u64_string(out, *c);
+            out.push(',');
         }
-        push_u64_string(&mut p, h.count().saturating_sub(finite_total));
-        p.push_str("],\"explicitBounds\":[");
+        push_u64_string(out, h.count().saturating_sub(finite_total));
+        out.push_str("],\"explicitBounds\":[");
         for (i, bound) in DURATION_BUCKET_BOUNDS.iter().enumerate() {
             if i > 0 {
-                p.push(',');
+                out.push(',');
             }
-            push_f64(&mut p, *bound);
+            push_f64(out, *bound);
         }
-        p.push_str("]}");
-        points.push(p);
+        out.push_str("]}");
     }
-    if points.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    out.push_str("{\"name\":");
-    push_string_value(&mut out, name);
-    out.push_str(",\"histogram\":{\"aggregationTemporality\":");
-    out.push_str(&CUMULATIVE.to_string());
-    out.push_str(",\"dataPoints\":[");
-    out.push_str(&points.join(","));
     out.push_str("]}}");
-    Some(out)
+}
+
+/// Points of one family: each series' label values paired with the family's attribute names
+/// (non-inlined: one copy serves every family).
+#[inline(never)]
+fn points<'a>(rows: &'a [Series], names: &[&'static str]) -> Vec<Point<'a>> {
+    rows.iter()
+        .map(|(labels, n)| {
+            (
+                names
+                    .iter()
+                    .zip(labels)
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect(),
+                *n as f64,
+            )
+        })
+        .collect()
 }
 
 /// Encodes an `ExportMetricsServiceRequest` as compact UTF-8 JSON; `None` when there is
@@ -220,152 +264,80 @@ pub fn encode_otlp_json(
     dropped: Option<u64>,
 ) -> Option<Vec<u8>> {
     let start_ns = snap.start_unix_ns.min(now_unix_ns);
-    let mut metrics: Vec<String> = Vec::new();
+    let mut metrics = String::new();
+    let m = &mut metrics;
 
     // Same order as `MetricsRegistry::render_prometheus`; the dropped family is last.
-    let routed: Vec<Point<'_>> = snap
-        .messages_routed
-        .iter()
-        .map(|((sb, tb, st), n)| {
-            (
-                vec![
-                    ("source_broker", sb.as_str()),
-                    ("target_broker", tb.as_str()),
-                    ("status", st.as_str()),
-                ],
-                *n as f64,
-            )
-        })
-        .collect();
-    metrics.extend(sum_metric(
+    sum_metric(
+        m,
         "postoffice_messages_routed_total",
-        &routed,
+        &points(
+            &snap.messages_routed,
+            &["source_broker", "target_broker", "status"],
+        ),
         start_ns,
         now_unix_ns,
-    ));
-
-    let errors: Vec<Point<'_>> = snap
-        .routing_errors
-        .iter()
-        .map(|((sb, err), n)| {
-            (
-                vec![("source_broker", sb.as_str()), ("error_type", err.as_str())],
-                *n as f64,
-            )
-        })
-        .collect();
-    metrics.extend(sum_metric(
+    );
+    sum_metric(
+        m,
         "postoffice_routing_errors_total",
-        &errors,
+        &points(&snap.routing_errors, &["source_broker", "error_type"]),
         start_ns,
         now_unix_ns,
-    ));
-
-    metrics.extend(histogram_metric(
+    );
+    histogram_metric(
+        m,
         "postoffice_routing_duration_seconds",
         &snap.routing_duration,
         start_ns,
         now_unix_ns,
-    ));
-
-    let dlq: Vec<Point<'_>> = snap
-        .dlq_messages
-        .iter()
-        .map(|((sb, db, dt), n)| {
-            (
-                vec![
-                    ("source_broker", sb.as_str()),
-                    ("dlq_broker", db.as_str()),
-                    ("dlq_topic", dt.as_str()),
-                ],
-                *n as f64,
-            )
-        })
-        .collect();
-    metrics.extend(sum_metric(
+    );
+    sum_metric(
+        m,
         "postoffice_dlq_messages_total",
-        &dlq,
+        &points(
+            &snap.dlq_messages,
+            &["source_broker", "dlq_broker", "dlq_topic"],
+        ),
         start_ns,
         now_unix_ns,
-    ));
-
-    let refused: Vec<Point<'_>> = snap
-        .dlq_refused
-        .iter()
-        .map(|((sb, reason), n)| {
-            (
-                vec![("source_broker", sb.as_str()), ("reason", reason.as_str())],
-                *n as f64,
-            )
-        })
-        .collect();
-    metrics.extend(sum_metric(
+    );
+    sum_metric(
+        m,
         "postoffice_dlq_refused_total",
-        &refused,
+        &points(&snap.dlq_refused, &["source_broker", "reason"]),
         start_ns,
         now_unix_ns,
-    ));
-
-    let ingress: Vec<Point<'_>> = snap
-        .ingress
-        .iter()
-        .map(|((sb, rule, act), n)| {
-            (
-                vec![
-                    ("source_broker", sb.as_str()),
-                    ("rule", rule.as_str()),
-                    ("action", act.as_str()),
-                ],
-                *n as f64,
-            )
-        })
-        .collect();
-    metrics.extend(sum_metric(
+    );
+    sum_metric(
+        m,
         "postoffice_ingress_total",
-        &ingress,
+        &points(&snap.ingress, &["source_broker", "rule", "action"]),
         start_ns,
         now_unix_ns,
-    ));
-
-    let senders: Vec<Point<'_>> = snap
-        .sender_events
-        .iter()
-        .map(|((sb, cat), n)| {
-            (
-                vec![("source_broker", sb.as_str()), ("category", cat.as_str())],
-                *n as f64,
-            )
-        })
-        .collect();
-    metrics.extend(sum_metric(
+    );
+    sum_metric(
+        m,
         "postoffice_sender_events_total",
-        &senders,
+        &points(&snap.sender_events, &["source_broker", "category"]),
         start_ns,
         now_unix_ns,
-    ));
+    );
 
-    let inflight: Vec<Point<'_>> = snap
-        .inflight
-        .iter()
-        .map(|(sb, n)| (vec![("source_broker", sb.as_str())], (*n).max(0) as f64))
-        .collect();
-    metrics.extend(gauge_metric(
+    gauge_metric(
+        m,
         "postoffice_inflight_messages",
-        &inflight,
+        &points(&snap.inflight, &["source_broker"]),
         now_unix_ns,
-    ));
+    );
 
-    let control: Vec<Point<'_>> = snap
-        .control_events
-        .iter()
-        .map(|(res, n)| (vec![("result", res.as_str())], *n as f64))
-        .collect();
-    metrics.extend(sum_metric(
+    sum_metric(
+        m,
         "postoffice_control_events_total",
-        &control,
+        &points(&snap.control_events, &["result"]),
         start_ns,
         now_unix_ns,
-    ));
+    );
 
     let mut pts: Vec<Point<'_>> = Vec::new();
     if let Some(n) = dropped {
@@ -374,14 +346,13 @@ pub fn encode_otlp_json(
     if let Some(n) = snap.dropped_traces {
         pts.push((vec![("signal", "traces")], n as f64));
     }
-    if !pts.is_empty() {
-        metrics.extend(sum_metric(
-            "postoffice_otel_dropped_total",
-            &pts,
-            start_ns,
-            now_unix_ns,
-        ));
-    }
+    sum_metric(
+        m,
+        "postoffice_otel_dropped_total",
+        &pts,
+        start_ns,
+        now_unix_ns,
+    );
 
     if metrics.is_empty() {
         return None;
@@ -399,7 +370,7 @@ pub fn encode_otlp_json(
     out.push_str("},\"scopeMetrics\":[{\"scope\":{\"name\":");
     push_string_value(&mut out, SCOPE_NAME);
     out.push_str("},\"metrics\":[");
-    out.push_str(&metrics.join(","));
+    out.push_str(&metrics);
     out.push_str("]}]}]}");
     Some(out.into_bytes())
 }
@@ -517,7 +488,7 @@ mod tests {
         let mut snap = MetricsSnapshot::default();
         snap.start_unix_ns = 50; // later than now: must be clamped
         snap.messages_routed
-            .insert(("a\"b".into(), "t".into(), "success".into()), 3);
+            .push((vec!["a\"b".into(), "t".into(), "success".into()], 3));
         let body = encode_otlp_json(&snap, &res(), 20, None).expect("payload");
         let text = String::from_utf8(body).unwrap();
         assert!(parse_json(&text).is_ok(), "invalid json: {text}");

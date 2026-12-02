@@ -178,3 +178,127 @@ its toolchain, and a 1.100.1 report would show a smaller delta than Phase 11 rec
 The scratch report from the default toolchain is `/datanapps/claude-tmp/po-tmp/po12-08-edge-report-1.100.1.json`;
 regenerate with `CARGO_TARGET_DIR=<private dir> PYTHONPATH=src .venv/bin/python scripts/verify_edge_profile.py`
 once the toolchain decision is made.
+
+---
+
+# Plan 12-09 baseline and attribution (gap closure for the 12-08 decision, option 2)
+
+**Decision being executed:** on 2026-12-02 the user chose option 2 of the 12-08 decision: trim the library, change no
+limit, baseline, script, `Cargo.toml`, `Cargo.lock` or cargo feature, and keep tracing in the edge build.
+
+**Tool:** `scripts/edge_size_probe.py` (new, hermetic tests in `tests/test_edge_size_probe.py`). It builds the edge profile with
+`cargo +<toolchain>`, strips with the gate's own `measure_file_sizes`, reads the baseline with the gate's own
+`load_size_baseline` and reports `lib_delta_bytes`, the distance to the 118,784 B rule and the 131,072 B limit, and `.text`.
+It never gates, never falls back to another library and builds into `/datanapps/cargo-target/po12-09-<tag>-<toolchain>`.
+
+```
+export TMPDIR=/datanapps/claude-tmp/po-tmp
+PYTHONPATH=src .venv/bin/python scripts/edge_size_probe.py measure --toolchains 1.88.0 1.90.0 \
+    --label base --tag work --json-out $TMPDIR/po12-09-base.json --symbols-dir $TMPDIR/po12-09-symbols
+git archive 4992e3a native/libpostoffice | tar -x -C $TMPDIR/po12-09-p11src
+PYTHONPATH=src .venv/bin/python scripts/edge_size_probe.py measure --toolchains 1.90.0 --label p11 --tag base \
+    --manifest-path $TMPDIR/po12-09-p11src/native/libpostoffice/Cargo.toml --symbols-dir $TMPDIR/po12-09-symbols
+PYTHONPATH=src .venv/bin/python scripts/edge_size_probe.py diff $TMPDIR/po12-09-symbols/p11-1.90.0.tsv \
+    $TMPDIR/po12-09-symbols/base-1.90.0.tsv --top 30
+```
+
+## Calibration against plan 12-08 (tree not yet trimmed, HEAD `41d5685`)
+
+| Toolchain | stripped | `lib_delta_bytes` | over rule (118,784) | over limit (131,072) | `.text` |
+|-----------|----------|-------------------|---------------------|----------------------|---------|
+| rustc 1.88.0 | 1,085,976 B | +147,456 B | 28,672 B | 16,384 B | 816,063 B |
+| rustc 1.90.0 | 1,088,520 B | +150,000 B | 31,216 B | 18,928 B | 821,521 B |
+
+This reproduces the 12-08 numbers exactly. The Phase 11 close `4992e3a` on 1.90.0 measures +96,408 B (`.text` 778,513 B),
+also as in 12-08. Quantization: on 1.88.0 the stripped size moves in 4,096 B steps (always 536 mod 4,096, like the
+baseline), so the rule is 29 steps; sub-step progress is only visible in `.text`. 1.90.0 is not quantized.
+
+## Attribution: largest symbols today (1.90.0, unstripped `nm -S -C`)
+
+`encode_otlp_json` 20,055; std `quicksort` 17,140; `route_core` 16,886; std gimli `Cache::with_global` 16,314 and
+`OnceCell::try_init` 15,605 and `Context::new` 12,882 and `drift::sort` 10,756 (std backtrace and sort code, not removable
+without `panic=abort` or build-std, both Cargo or profile changes); `RawTable::reserve_rehash` 10,672;
+`apply_validated_action` 10,644; `BTreeMap Entry::or_insert` 10,167; `Firewall::from_json_str` 9,991;
+`render_prometheus` 9,590; `sender_report` 7,799; `converge_from_redis` 7,560; `http_post` 6,774;
+`CodecRegistry::serialize` 6,614; `deserialize` 6,464; `Rule::check` 6,367; `BudgetedDlq::admit` 6,227;
+`parse_signal_tail` closure 5,940; `observe_duration` 5,912.
+
+## Attribution: growth since Phase 11 (1.90.0, `diff` of the two dumps; total symbol delta +42,993 B)
+
+`route_core` +16,886 (it replaces `route_inner` -13,387, so the net hook cost is about 3.5 KB), `parse_signal_tail` closure
++5,940 (replaces `OtlpConfig::parse` closure -5,940), `parse_traces` +4,443, `encode_trace_batch` +3,601,
+`parse_signal_tail` +3,165, `parse_endpoint` +3,068, `start_otlp_exporter` +2,291, `spawn_worker` +2,230,
+`route` +2,157, `begin_message` +1,881, `drain` +1,541, `push_u64` +1,501, `MessageTrace::finish` +1,440,
+`__rust_begin_short_backtrace` +1,439, `start_egress` +1,386, `end_egress` +1,173, `valid_tracestate` +976,
+`decode_hex` +975, `route_id` +803, `Mutex<Inner>` drop +785, `RawVec::grow_one` +752, VecDeque drain glue about +2,600
+across five symbols, `Worker::with_source` +619, `with_caps` +577, `split_member` +529, `fail_egress` +527.
+Section view on 1.90.0 (12-08 measurement): `.text` +43,008 of +53,592 B total growth, `.eh_frame` +4,932,
+`.rela.dyn` +1,584, `.gcc_except_table` +1,332, `.rodata` +1,256.
+
+## Candidate ranking (by bytes of code a candidate rewrites, then planner prior)
+
+1. `render_prometheus` (9,590 B, 14 inline `format!` sites): fold behind two non-inlined helpers.
+2. `encode_otlp_json` (20,055 B, nine inlined iterate-map-collect chains): point builders per key arity.
+3. `route_core` trace hook sites (about 3.5 KB of net hook code): outline into helpers.
+4. Sweep: `apply_validated_action`, `sender_report`, `http_post`, `observe_duration` and `record_*` entry code, `route_to_dlq`,
+   `MetricsSnapshot::capture`, exporter worker body for both signals, `VecDeque<SpanData>` drain glue.
+
+## Planner scratch results (carried from the plan, to compare with this execution's own numbers)
+
+Incremental, stripped delta 1.90.0 / 1.88.0: start 150,000 / 147,456; `inline(never)` on the four `encode.rs` builders
+149,840 / 147,456; two helpers for the four `route_core` hook sites 149,632 / 147,456; `render_prometheus` through two
+helpers 142,880 / 135,168; `encode_otlp_json` through two point builders 139,232 / 131,072. Tried, neutral or worse:
+`.concat()` for config warnings (+280 B), `push_u64` via `from_utf8` plus outlined `push_hex` (+80 B), folding the three
+first-failure DLQ blocks (0 B).
+
+## Plan 12-09 trim log
+
+Every row is one commit; deltas are `lib_delta_bytes` from `scripts/edge_size_probe.py measure` (stripped, same definition as the
+gate). Rule is 118,784 B. 1.88.0 moves in 4,096 B steps, so `.text` shows progress inside a step. The planner's scratch estimates are
+in the section above; the measured effects are close for the first two trims and better after the sweep found two more std
+instantiations (the stable sort and the `BTreeMap` clone and entry code).
+
+| # | Commit | Change | `.text` 1.88.0 / 1.90.0 | Delta 1.88.0 | Delta 1.90.0 |
+|---|--------|--------|-------------------------|--------------|--------------|
+| 0 | `edbef6c`, `f7329bf` | probe and pin tests (no library change) | 816,063 / 821,521 | +147,456 | +150,000 |
+| 1 | `4eae706` | `render_prometheus` through non-inlined `prom_header` and `prom_int`/`prom_head` helpers (14 `format!` sites gone, labels escaped by `write_escaped_str`) | 811,439 / 816,881 | +135,168 | +141,920 |
+| 2 | `a0a0a66` | `encode_otlp_json` point builders per key arity | 806,623 / 812,417 | +126,976 | +137,600 |
+| 3 | `1f69c05` | metrics written straight into one buffer (no `Vec<String>` plus `join`), numbers through `fmt::Write` | 802,895 / 808,177 | +126,976 | +132,800 |
+| 4 | `a9150d3`, `7a030fc` | `sender_report`: index merge sort replaces std `sort_by` (the only non-test user of the std stable sort outside std's own backtrace code) | 797,359 / 803,105 | +118,784 | +127,776 |
+| 5 | `ed27cc1` | `MetricsSnapshot` series as flat vectors (no `BTreeMap::clone`), one `points` builder | 793,743 / 799,697 | +114,688 | +125,280 |
+| 6 | `6be2438` | trace `push_u64` through `fmt` (1.88.0 not measured alone, inside a 4,096 B step) | n/a / 798,705 | +114,688 | +124,240 |
+| 7 | `dd854c7` | one `CounterKey` type for every counter family (shorter keys padded with empty strings, same order): the `BTreeMap` entry, iteration and drop code exists once | 787,775 / 793,665 | **+110,592** | **+117,976** |
+
+Tried and not needed: `#[inline(never)]` on `MetricsRegistry::label` (0 B, it was already out of line, reverted without a commit).
+Not attempted, still available if a later change needs bytes: the three `fail_egress` sites and the `start_egress` site of
+`route_core` (planner estimate 0.2 KB), `parse_endpoint` and `parse_traces` `format!` sites, exporter worker body per signal,
+`apply_validated_action`, `http_post`. Deviation note: trim 4 edits `firewall.rs`, which the plan's file list did not name; it
+is the Task 2 sweep (item 4) applied to the largest std instantiation the attribution found, behavior pinned first.
+
+The remaining std overhead on 1.90.0 (about 10 KB more than on 1.88.0) is `OnceCell::try_init`, the thread-info
+`set_current_info` and BTreeMap removal code inside std and cannot be reached from this crate; the stable sort that remains in the
+dump belongs to std's backtrace symbolization.
+
+## Plan 12-09 final gate (real `scripts/verify_edge_profile.py`, private target directories, HEAD after trim 7)
+
+| Toolchain | `libpostoffice.so` stripped | `lib_delta_bytes` | Slack to rule (118,784) | Headroom to limit (131,072) | worker stripped / delta | idle RSS | loaded RSS | throughput | `otlp_exercised_gate` | `all_gates_passed` |
+|-----------|-----------------------------|-------------------|-------------------------|-----------------------------|-------------------------|----------|-----------|------------|-----------------------|--------------------|
+| rustc 1.88.0 | 1,049,112 B | +110,592 B | 8,192 B | 20,480 B | 606,872 B / -8,192 B | 14.05 MB | 37.58 MB | 10,823 msg/s | true | true |
+| rustc 1.90.0 | 1,056,496 B | +117,976 B | 808 B | 13,096 B | 624,440 B / +9,376 B | 14.05 MB | 37.53 MB | 11,158 msg/s | true | true |
+| rustc 1.100.1 (stable) | 997,672 B | +59,152 B | 59,632 B | 71,920 B | 577,112 B / -37,952 B | 13.26 MB | 37.47 MB | 10,761 msg/s | true | true |
+
+The report `libpostoffice_so_stripped_bytes` of each run equals the probe's stripped size for the same toolchain (1,049,112 and
+1,056,496), so no run fell back to another library. The limit, the baseline, `scripts/verify_edge_profile.py`, `Cargo.toml`,
+`Cargo.lock`, every cargo feature and `requirements.txt` are unchanged (`git diff 7c595bd` is empty for them), and tracing is
+still compiled into the edge build with no feature flag.
+
+The tracked `docs/benchmarks/edge_profile_report.json` was regenerated with
+`RUSTUP_TOOLCHAIN=1.90.0 scripts/verify_edge_profile.py --output docs/benchmarks/edge_profile_report.json` (the toolchain with the larger
+delta). The frozen script does not record its toolchain, so a one-line JSON post-process added the top-level `toolchain` key
+(`rustc 1.90.0 (1159e78c4 2025-09-14)`).
+
+## Decision (resolved)
+
+The 12-08 decision is resolved by option 2 (trim, no limit or baseline change, tracing stays in the edge build). Both bracketing
+toolchains and the default toolchain pass every gate. The 1.90.0 slack to the 118,784 B plan rule is only 808 B: a later Phase
+12 follow-up that adds code to the edge library should re-run `scripts/edge_size_probe.py` on 1.88.0 and 1.90.0 before merging.

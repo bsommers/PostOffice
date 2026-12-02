@@ -558,6 +558,38 @@ pub struct SenderLedger {
     pub overflow_events: u64,
 }
 
+/// Indices of `keys` in stable descending order (equal keys keep their input order): a
+/// bottom-up merge sort, the same result as `sort_by` on the keys without instantiating the
+/// std stable sort.
+fn order_desc(keys: &[(u64, u64)]) -> Vec<usize> {
+    let n = keys.len();
+    let mut cur: Vec<usize> = (0..n).collect();
+    let mut tmp: Vec<usize> = vec![0; n];
+    let mut width = 1;
+    while width < n {
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            let (mut i, mut j) = (start, mid);
+            for slot in &mut tmp[start..end] {
+                // Take the right run only when it is strictly greater, which keeps ties stable.
+                if i < mid && (j >= end || keys[cur[j]] <= keys[cur[i]]) {
+                    *slot = cur[i];
+                    i += 1;
+                } else {
+                    *slot = cur[j];
+                    j += 1;
+                }
+            }
+            start = end;
+        }
+        std::mem::swap(&mut cur, &mut tmp);
+        width *= 2;
+    }
+    cur
+}
+
 impl SenderLedger {
     pub fn from_json(spec: &JsonValue) -> Result<Self, String> {
         let max_keys = spec
@@ -791,11 +823,16 @@ impl SenderLedger {
             all.push(o);
         }
         // Stable sort descending by (cur, total) matching Python's `entries.sort(key=..., reverse=True)`
-        all.sort_by(|a, b| (b.cur, b.total).cmp(&(a.cur, a.total)));
+        // A small index merge sort keeps the large std stable-sort instantiation out of the
+        // edge library; the order is identical.
+        let keys: Vec<(u64, u64)> = all.iter().map(|e| (e.cur, e.total)).collect();
+        let order = order_desc(&keys);
+        let mut slots: Vec<Option<LedgerEntry>> = all.into_iter().map(Some).collect();
 
-        let rows: Vec<JsonValue> = all
+        let rows: Vec<JsonValue> = order
             .into_iter()
             .take(top)
+            .filter_map(|i| slots[i].take())
             .map(|e| {
                 let cats: Vec<(String, JsonValue)> = e
                     .categories
@@ -1109,5 +1146,87 @@ fn parse_rule(spec: &JsonValue) -> Result<Rule, String> {
             })
         }
         other => Err(format!("Unknown ingress rule type '{}'", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `order_desc` equals the std stable `sort_by` for every length up to 70 with many ties.
+    #[test]
+    fn order_desc_matches_the_std_stable_sort() {
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        for n in 0..70usize {
+            for range in [1u64, 2, 3, 10] {
+                let keys: Vec<(u64, u64)> = (0..n)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        ((state >> 33) % range, (state >> 40) % range)
+                    })
+                    .collect();
+                let mut want: Vec<usize> = (0..n).collect();
+                want.sort_by(|&a, &b| keys[b].cmp(&keys[a]));
+                assert_eq!(order_desc(&keys), want, "n={n} range={range}");
+            }
+        }
+    }
+
+    fn ledger() -> SenderLedger {
+        SenderLedger::from_json(&parse_json("{}").unwrap()).unwrap()
+    }
+
+    /// Plan 12-09: the report order is the stable descending order by `(cur, total)`; many ties
+    /// keep insertion order. The reference is the std stable sort on the same entries.
+    #[test]
+    fn sender_report_orders_by_window_then_total_and_keeps_ties_stable() {
+        let mut l = ledger();
+        // (sender, events at t=0, events at t=100); the window is 60 s so t=0 events leave `cur`.
+        let plan: [(&str, u32, u32); 12] = [
+            ("s0", 3, 0),
+            ("s1", 1, 2),
+            ("s2", 3, 0),
+            ("s3", 2, 2),
+            ("s4", 3, 1),
+            ("s5", 1, 0),
+            ("s6", 5, 0),
+            ("s7", 2, 2),
+            ("s8", 3, 0),
+            ("s9", 1, 2),
+            ("s10", 0, 4),
+            ("s11", 0, 4),
+        ];
+        for (sender, early, _) in plan {
+            for _ in 0..early {
+                l.record("b", sender, "malformed", 0.0).unwrap();
+            }
+        }
+        for (sender, _, late) in plan {
+            for _ in 0..late {
+                l.record("b", sender, "oversize", 100.0).unwrap();
+            }
+        }
+        let report = l.sender_report(100, 100.0);
+        let got: Vec<String> = report
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.get("sender").and_then(|v| v.as_str()).unwrap().to_string())
+            .collect();
+        let mut reference = l.entries.clone();
+        reference.sort_by(|a, b| (b.cur, b.total).cmp(&(a.cur, a.total)));
+        let want: Vec<String> = reference.iter().map(|e| e.sender.clone()).collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 12);
+        // Pinned order, captured from the std stable sort before the trim.
+        assert_eq!(
+            got,
+            ["s10", "s11", "s3", "s7", "s1", "s9", "s4", "s6", "s0", "s2", "s8", "s5"]
+        );
+        // `top` truncates after sorting.
+        let top3 = l.sender_report(3, 100.0);
+        assert_eq!(top3.as_array().unwrap().len(), 3);
     }
 }
