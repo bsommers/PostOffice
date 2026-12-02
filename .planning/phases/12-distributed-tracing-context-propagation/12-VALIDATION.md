@@ -1,8 +1,8 @@
 ---
 phase: "12"
 slug: distributed-tracing-context-propagation
-status: executed-size-gate-blocked
-nyquist_compliant: false
+status: executed
+nyquist_compliant: true
 wave_0_complete: true
 created: "2026-11-21"
 ---
@@ -34,10 +34,10 @@ created: "2026-11-21"
 | OTEL-03 | Native emits same span set via route_native + trace_end | integration | `python -m unittest tests.test_native_trace` | ✅ passing (21 tests; cargo `engine::route_trace_tests`) |
 | OTEL-03 | Python/native span parity | parity | `python -m unittest tests.test_trace_parity` | ✅ passing (18 scenarios, 1 skipped with reason) |
 | OTEL-04 | Per-adapter extract/inject (MQTT5, AMQP, Kafka, HTTP, WS) | unit | `python -m unittest tests.test_trace_propagation_plugins tests.test_trace_propagation_http_ws` | ✅ passing |
-| OTEL-04 | W3C vector table in both parsers | unit | unittest + `cargo test --lib trace` | ✅ passing (cargo: 227 lib tests) |
+| OTEL-04 | W3C vector table in both parsers | unit | unittest + `cargo test --lib trace` | ✅ passing (cargo: 236 lib tests after the plan 12-09 pin tests) |
 | OTEL-04 | Multi-hop MQTT→Kafka→AMQP one trace ID | integration | `python -m unittest tests.test_trace_multihop` | ✅ passing |
 | SC4/SC5 | Absent/malformed traceparent routes+acks; off by default; outage never blocks | unit | `python -m unittest tests.test_otel_tracing tests.test_native_trace tests.test_otel_trace_outage tests.test_trace_config_matrix` | ✅ passing |
-| Size gate | Edge size/RSS/throughput | script | `PYTHONPATH=src .venv/bin/python scripts/verify_edge_profile.py` | ⚠ passes on rustc 1.100.1 (+91,768 B); FAILS the 131,072 B lib limit on rustc 1.88.0 (+147,456 B) and 1.90.0 (+150,000 B); escalated, see 12-SIZE.md |
+| Size gate | Edge size/RSS/throughput | script | `PYTHONPATH=src .venv/bin/python scripts/verify_edge_profile.py` | ✅ passing on rustc 1.88.0 (+110,592 B), 1.90.0 (+117,976 B) and 1.100.1 (+59,152 B), all under the 118,784 B rule and the unchanged 131,072 B limit (plan 12-09 trims, see 12-SIZE.md) |
 
 ## Wave 0 Requirements
 
@@ -56,6 +56,6 @@ All phase behaviors have automated verification.
 - [x] No 3 consecutive tasks without automated verify
 - [x] Wave 0 covers all MISSING references
 - [x] No watch-mode flags
-- [ ] `nyquist_compliant: true` set in frontmatter (withheld: every row has a passing automated test, but the size-gate row fails on the pinned-style toolchains 1.88.0 and 1.90.0; set it once the 12-SIZE.md decision is made)
+- [x] `nyquist_compliant: true` set in frontmatter (every row passes, including the size gate on 1.88.0, 1.90.0 and 1.100.1 after plan 12-09)
 
-**Approval:** pending (plan 12-08 gate: Rust 227 lib + 5 fuzz tests pass, Python 1,243 tests pass, size gate blocked on older toolchains, see 12-SIZE.md)
+**Approval:** approved after plan 12-09 (size gate trimmed to +110,592 B on 1.88.0, +117,976 B on 1.90.0 and +59,152 B on 1.100.1 with limits, baseline, script and Cargo files unchanged; Rust 236 lib + 5 fuzz tests pass; see 12-SIZE.md)
