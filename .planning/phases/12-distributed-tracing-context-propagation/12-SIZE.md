@@ -302,3 +302,32 @@ delta). The frozen script does not record its toolchain, so a one-line JSON post
 The 12-08 decision is resolved by option 2 (trim, no limit or baseline change, tracing stays in the edge build). Both bracketing
 toolchains and the default toolchain pass every gate. The 1.90.0 slack to the 118,784 B plan rule is only 808 B: a later Phase
 12 follow-up that adds code to the edge library should re-run `scripts/edge_size_probe.py` on 1.88.0 and 1.90.0 before merging.
+
+---
+
+# Review fixes WR-01, WR-02 and WR-04 (after the 12-REVIEW.md follow-up)
+
+**Measured:** 2026-12-02 with `scripts/edge_size_probe.py measure --toolchains 1.88.0 1.90.0` (private target directories under
+`/datanapps/cargo-target/po12-fix-probe`, not the shared `po-target-edge`) and with the real gate,
+`RUSTUP_TOOLCHAIN=<v> CARGO_TARGET_DIR=/datanapps/cargo-target/po12-fix-edge-<v> scripts/verify_edge_profile.py --output
+/datanapps/claude-tmp/po-tmp/po12-fix-edge-report-<v>.json`. Verification ran in the isolated worktree checkout; the numbers are
+reproducible by running the same commands in any checkout of this commit. 1.100.1 was not re-measured (not needed for the rule).
+
+| Step | `lib_delta_bytes` 1.88.0 | `lib_delta_bytes` 1.90.0 |
+|------|--------------------------|--------------------------|
+| After 12-09 (HEAD `7eb1901`) | +110,592 | +117,976 |
+| WR-01 + WR-04 + WR-02 as first written (own code only) | +110,600 | +119,256 (472 B over the 118,784 rule) |
+| WR-02 with the open-span close path shared by `end_egress`, reap and eviction (`close_open`) | n/a | +118,760 (24 B slack) |
+| plus one `format!` for the https and unsupported-scheme warnings in `parse_endpoint` (text unchanged) | **+110,600** | **+118,416** |
+
+Final: rule `<= 118,784` met on both (8,184 B of slack on 1.88.0 which moves in 4,096 B steps, 368 B on 1.90.0); hard limit 131,072 B met
+(20,472 B and 12,656 B of headroom). Stripped library 1,049,120 B (1.88.0) and 1,056,936 B (1.90.0); worker stripped 606,872 B and 624,424 B.
+`verify_edge_profile.py` `all_gates_passed: true` on both: idle RSS 14.05 / 14.14 MB, loaded RSS 37.57 / 37.65 MB, throughput 10,518 /
+11,032 msg/s, `otlp_exercised_gate` true. The tracked `docs/benchmarks/edge_profile_report.json` was regenerated for 1.90.0 (its lib size
+changed) and keeps the `toolchain` key.
+
+Trim made for this follow-up: the https and unsupported-scheme warnings of `parse_endpoint` now share one `format!` (-344 B on 1.90.0).
+Slack on 1.90.0 is only 368 B: any further library growth must re-run `scripts/edge_size_probe.py` on 1.88.0 and 1.90.0. Trim candidates
+still unused: `fail_egress` and `start_egress` sites in `route_core`, the `parse_traces` and `parse_signal_tail` warning `format!` sites,
+exporter worker body per signal, `apply_validated_action`, `http_post`.
+
