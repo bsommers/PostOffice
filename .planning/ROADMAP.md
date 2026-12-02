@@ -151,9 +151,10 @@ Plans:
   4. Messages with no `traceparent`, a malformed one, or an ingress protocol with no header carrier start a new trace and are still routed and acknowledged normally.
   5. Tracing is off by default, and a collector outage never blocks or drops routing (same gate as Phase 10).
 
-**Plans:** 7/8 plans executed
+**Plans:** 9/9 plans executed
 
 Plans:
+- [x] 12-09-PLAN.md
 - [x] 12-01-PLAN.md — Tracer: Kafka-in to Router to Kafka-out Python slice with OTLP export to a loopback collector, traces env config and PostOffice lifecycle, metrics-suite regression guard (OTEL-03, OTEL-04)
 - [x] 12-02-PLAN.md — Wave-0 native foundation: shared W3C vector table, std-only Rust tracing core, OTLP trace encoder and shared exporter worker, edge size measurement with escalate-to-user gate (OTEL-03, OTEL-04)
 - [x] 12-03-PLAN.md — Python hardening: vector-table parser, attribute whitelist, every Router branch's span status and reason, protocol names, off-path byte identity (OTEL-03, OTEL-04)
@@ -161,7 +162,7 @@ Plans:
 - [x] 12-05-PLAN.md — Native engine instrumentation of route_inner, published[i].trace outcome contract, traces dropped family and HELP alignment (OTEL-03, OTEL-04)
 - [x] 12-06-PLAN.md — po_engine_trace_end C ABI, header, ctypes and facade, FFI end-to-end and outage tests, edge size re-gate (OTEL-03, OTEL-04)
 - [x] 12-07-PLAN.md — Cross-engine span parity, MQTT 5 to Kafka to AMQP single-trace multi-hop, collector-outage safety and traces env matrix, tracing-aware shadow harness (OTEL-03, OTEL-04)
-- [ ] 12-08-PLAN.md — Distributed tracing user guide and corrections, CHANGELOG, phase gate with regenerated edge report (OTEL-03, OTEL-04)
+- [x] 12-08-PLAN.md — Distributed tracing user guide and corrections, CHANGELOG, phase gate with regenerated edge report (OTEL-03, OTEL-04)
 
 #### Phase 13: OTLP Logs & DLQ Event Export
 
@@ -206,7 +207,7 @@ Plans:
 | 9. Native Metrics Parity | v3.2 | 4/4 | Complete    | 2026-11-17 |
 | 10. Python OTLP Metrics Export & Safety Gates | v3.2 | 5/5 | Complete    | 2026-11-18 |
 | 11. Native OTLP Metrics Export | v3.2 | 8/8 | Complete    | 2026-11-20 |
-| 12. Distributed Tracing & Context Propagation | v3.2 | 7/8 | In Progress | - |
+| 12. Distributed Tracing & Context Propagation | v3.2 | 9/9 | In Progress | - |
 | 13. OTLP Logs & DLQ Event Export | v3.2 | 0/TBD | Not started | - |
 | 14. Control Plane Runtime Config & Route-Filter Validation | v3.2 | 0/TBD | Not started | - |
 
