@@ -353,6 +353,7 @@ impl Worker {
             Source::Traces(recorder) => {
                 // The recorder has its own lock; the engine state is never touched. A whole
                 // ring is drained per tick in payloads of at most 512 spans.
+                recorder.reap_open(unix_now_ns());
                 for _ in 0..=(RING_CAP / MAX_BATCH_SPANS) {
                     let spans = recorder.drain(MAX_BATCH_SPANS);
                     let full = spans.len() >= MAX_BATCH_SPANS;
@@ -1241,6 +1242,29 @@ mod tests {
                 .map(|s| s.get("name").and_then(|n| n.as_str()).unwrap().to_string())
                 .collect();
             assert_eq!(names, vec!["route", "ingress"]);
+            assert_eq!(dropped.load(Ordering::Relaxed), 0);
+            handle.stop();
+        }
+
+        #[test]
+        fn the_flush_tick_reaps_aged_open_egress_spans_and_exports_them_unfinished() {
+            let c = ScriptedCollector::start(vec![respond(200)]);
+            let (rec, dropped) = recorder();
+            rec.set_open_max_age_ns(1);
+            let mut m = rec.begin_message("src", "mqtt", "a/b", 3, None, None);
+            m.begin_route();
+            let (h, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
+            m.finish();
+            assert!(h != 0 && rec.open_len() == 1);
+            let (cfg, _) = traces_cfg(&c.url(), 10);
+            let handle =
+                ExporterHandle::start_traces(cfg, fast_opts(), Arc::clone(&rec)).expect("start");
+            assert!(wait_until(WAIT, || rec.open_len() == 0));
+            assert!(wait_until(WAIT, || {
+                c.requests().iter().any(|r| {
+                    String::from_utf8_lossy(&r.body).contains("\"unfinished\"")
+                })
+            }));
             assert_eq!(dropped.load(Ordering::Relaxed), 0);
             handle.stop();
         }

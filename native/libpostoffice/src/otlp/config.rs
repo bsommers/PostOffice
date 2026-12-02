@@ -185,24 +185,20 @@ fn parse_endpoint(url: &str, signal: &str, warnings: &mut Vec<String>) -> Option
             return None;
         }
     };
-    match parts.scheme.as_str() {
-        "http" => {}
-        "https" => {
-            warnings.push(format!(
-                "OTLP endpoint {} uses https but native export has no TLS support; native \
-                 {signal} export disabled (send to a local collector or sidecar over http \
-                 instead)",
-                parts.display()
-            ));
-            return None;
-        }
-        _ => {
-            warnings.push(format!(
-                "OTLP endpoint {} has an unsupported scheme; native {signal} export disabled",
-                parts.display()
-            ));
-            return None;
-        }
+    if parts.scheme != "http" {
+        let (why, hint) = if parts.scheme == "https" {
+            (
+                "uses https but native export has no TLS support",
+                " (send to a local collector or sidecar over http instead)",
+            )
+        } else {
+            ("has an unsupported scheme", "")
+        };
+        warnings.push(format!(
+            "OTLP endpoint {} {why}; native {signal} export disabled{hint}",
+            parts.display()
+        ));
+        return None;
     }
     let port = parts.port.unwrap_or(80);
     let host_header = if port == 80 {

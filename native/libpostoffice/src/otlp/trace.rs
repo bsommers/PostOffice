@@ -15,8 +15,11 @@ use super::unix_now_ns;
 
 /// Span ring capacity (drop-oldest, counted).
 pub const RING_CAP: usize = 2048;
-/// Open-egress table capacity (drop-oldest, counted).
+/// Open-egress table capacity (the oldest is ended as unfinished and exported).
 pub const OPEN_CAP: usize = 4096;
+/// An open egress span the host has not ended within this long (5 minutes, Kafka's default
+/// delivery timeout) is ended as unfinished at the next flush tick.
+pub const OPEN_MAX_AGE_NS: u64 = 300_000_000_000;
 /// Largest number of spans in one encoded payload; callers chunk.
 pub const MAX_BATCH_SPANS: usize = 512;
 /// String attribute values are cut to this many characters.
@@ -27,10 +30,12 @@ pub const KIND_INTERNAL: u8 = 1;
 pub const KIND_PRODUCER: u8 = 4;
 pub const KIND_CONSUMER: u8 = 5;
 /// OTLP `Status.Code` integers.
+pub const STATUS_UNSET: u8 = 0;
 pub const STATUS_OK: u8 = 1;
 pub const STATUS_ERROR: u8 = 2;
 
 const REASON_PUBLISH_FAILURE: &str = "publish_failure";
+const REASON_UNFINISHED: &str = "unfinished";
 const MAX_HEADER_LEN: usize = 512;
 const MAX_TRACESTATE_MEMBERS: usize = 32;
 /// Handles stay below 2^53 so a JSON number represents them exactly.
@@ -453,6 +458,7 @@ pub struct TraceRecorder {
     threshold: u64,
     ring_cap: usize,
     open_cap: usize,
+    open_max_age_ns: AtomicU64,
 }
 
 impl TraceRecorder {
@@ -476,6 +482,7 @@ impl TraceRecorder {
             threshold: sampler_threshold(ratio),
             ring_cap: ring_cap.max(1),
             open_cap: open_cap.max(1),
+            open_max_age_ns: AtomicU64::new(OPEN_MAX_AGE_NS),
         })
     }
 
@@ -498,6 +505,34 @@ impl TraceRecorder {
         }
     }
 
+    /// Ends a removed open span and moves it to the ring (only a ring overflow is a drop).
+    #[inline(never)]
+    fn close_open(&self, g: &mut Inner, mut span: Box<SpanData>, status: u8, reason: Option<&str>) {
+        span.end_with(status, reason);
+        self.push_ring(g, *span);
+    }
+
+    /// Ends a span the host never ended: UNSET with reason `unfinished`, exported as usual.
+    fn end_unfinished(&self, g: &mut Inner, span: Box<SpanData>) {
+        self.close_open(g, span, STATUS_UNSET, Some(REASON_UNFINISHED));
+    }
+
+    /// Ends open egress spans older than the lifetime (oldest first). Run on the flush tick.
+    pub fn reap_open(&self, now_ns: u64) {
+        let cutoff = now_ns.saturating_sub(self.open_max_age_ns.load(Ordering::Relaxed));
+        let mut g = self.lock();
+        while g.open.front().map_or(false, |e| e.1.start_ns < cutoff) {
+            if let Some((_, span)) = g.open.pop_front() {
+                self.end_unfinished(&mut g, span);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_open_max_age_ns(&self, ns: u64) {
+        self.open_max_age_ns.store(ns, Ordering::Relaxed);
+    }
+
     /// Registers an open egress span and returns its handle (0 only past 2^53, unreachable).
     fn open_insert(&self, span: SpanData) -> u64 {
         let mut g = self.lock();
@@ -507,8 +542,9 @@ impl TraceRecorder {
             return 0;
         }
         if g.open.len() >= self.open_cap {
-            g.open.pop_front();
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, old)) = g.open.pop_front() {
+                self.end_unfinished(&mut g, old);
+            }
         }
         g.open.push_back((h, Box::new(span)));
         h
@@ -525,13 +561,13 @@ impl TraceRecorder {
             Ok(i) => i,
             Err(_) => return,
         };
-        if let Some((_, mut span)) = g.open.remove(idx) {
-            if ok {
-                span.end_with(STATUS_OK, None);
+        if let Some((_, span)) = g.open.remove(idx) {
+            let (status, reason) = if ok {
+                (STATUS_OK, None)
             } else {
-                span.end_with(STATUS_ERROR, Some(REASON_PUBLISH_FAILURE));
-            }
-            self.push_ring(&mut g, *span);
+                (STATUS_ERROR, Some(REASON_PUBLISH_FAILURE))
+            };
+            self.close_open(&mut g, span, status, reason);
         }
     }
 

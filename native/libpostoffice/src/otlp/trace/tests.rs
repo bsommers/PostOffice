@@ -481,7 +481,7 @@ fn ring_keeps_the_newest_spans_and_counts_every_drop() {
 }
 
 #[test]
-fn open_table_evicts_the_oldest_and_unknown_handles_are_noops() {
+fn open_table_finishes_the_oldest_as_unfinished_and_unknown_handles_are_noops() {
     let (r, dropped) = rec_with(1.0, 64, 2);
     let mut m = begin(&r, Some(TP), None);
     m.begin_route();
@@ -490,9 +490,10 @@ fn open_table_evicts_the_oldest_and_unknown_handles_are_noops() {
     let (h3, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
     assert!(h1 != 0 && h1 < h2 && h2 < h3);
     assert_eq!(r.open_len(), 2);
-    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    // WR-02: the evicted span is exported as unfinished, not silently discarded and counted.
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
     let before = r.ring_len();
-    r.end_egress(h1, true); // evicted
+    r.end_egress(h1, true); // evicted already
     r.end_egress(0, true);
     r.end_egress(u64::MAX, false);
     assert_eq!(r.ring_len(), before);
@@ -501,7 +502,16 @@ fn open_table_evicts_the_oldest_and_unknown_handles_are_noops() {
     r.end_egress(h3, true);
     assert_eq!(r.ring_len(), before + 2);
     assert_eq!(r.open_len(), 0);
-    assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    let spans = r.drain(100);
+    let unfinished: Vec<&SpanData> = spans
+        .iter()
+        .filter(|s| s.attr_str(AttrKey::Reason) == Some("unfinished"))
+        .collect();
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].name, "egress");
+    assert_eq!(unfinished[0].status, 0);
+    assert!(unfinished[0].end_ns >= unfinished[0].start_ns);
 }
 
 #[test]
@@ -540,6 +550,39 @@ fn handles_are_unique_across_recorders_so_a_stale_handle_is_a_noop() {
     let (open, ring) = (fresh.open_len(), fresh.ring_len());
     fresh.end_egress(stale, false);
     assert_eq!((fresh.open_len(), fresh.ring_len()), (open, ring));
+}
+
+#[test]
+fn aged_open_egress_spans_are_reaped_and_exported_as_unfinished() {
+    let (r, dropped) = rec();
+    let t0 = unix_now_ns();
+    let mut m = begin(&r, Some(TP), None);
+    m.begin_route();
+    let (h, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
+    m.finish();
+    let _ = r.drain(100);
+    assert_eq!(r.open_len(), 1);
+
+    // Younger than the lifetime: kept.
+    r.reap_open(t0 + OPEN_MAX_AGE_NS - 1);
+    assert_eq!(r.open_len(), 1);
+    assert_eq!(r.ring_len(), 0);
+
+    // Past the lifetime: ended UNSET with reason `unfinished`, in the ring, not counted as a drop.
+    r.reap_open(unix_now_ns() + OPEN_MAX_AGE_NS + 1);
+    assert_eq!(r.open_len(), 0);
+    assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    let spans = r.drain(10);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name, "egress");
+    assert_eq!(spans[0].status, 0);
+    assert_eq!(spans[0].attr_str(AttrKey::Reason), Some("unfinished"));
+    assert!(spans[0].end_ns >= spans[0].start_ns);
+
+    // A late confirm for the reaped span is a no-op.
+    r.end_egress(h, true);
+    assert_eq!(r.ring_len(), 0);
+    assert_eq!(r.open_len(), 0);
 }
 
 #[test]
