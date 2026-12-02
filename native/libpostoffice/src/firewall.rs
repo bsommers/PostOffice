@@ -1111,3 +1111,64 @@ fn parse_rule(spec: &JsonValue) -> Result<Rule, String> {
         other => Err(format!("Unknown ingress rule type '{}'", other)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger() -> SenderLedger {
+        SenderLedger::from_json(&parse_json("{}").unwrap()).unwrap()
+    }
+
+    /// Plan 12-09: the report order is the stable descending order by `(cur, total)`; many ties
+    /// keep insertion order. The reference is the std stable sort on the same entries.
+    #[test]
+    fn sender_report_orders_by_window_then_total_and_keeps_ties_stable() {
+        let mut l = ledger();
+        // (sender, events at t=0, events at t=100); the window is 60 s so t=0 events leave `cur`.
+        let plan: [(&str, u32, u32); 12] = [
+            ("s0", 3, 0),
+            ("s1", 1, 2),
+            ("s2", 3, 0),
+            ("s3", 2, 2),
+            ("s4", 3, 1),
+            ("s5", 1, 0),
+            ("s6", 5, 0),
+            ("s7", 2, 2),
+            ("s8", 3, 0),
+            ("s9", 1, 2),
+            ("s10", 0, 4),
+            ("s11", 0, 4),
+        ];
+        for (sender, early, _) in plan {
+            for _ in 0..early {
+                l.record("b", sender, "malformed", 0.0).unwrap();
+            }
+        }
+        for (sender, _, late) in plan {
+            for _ in 0..late {
+                l.record("b", sender, "oversize", 100.0).unwrap();
+            }
+        }
+        let report = l.sender_report(100, 100.0);
+        let got: Vec<String> = report
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.get("sender").and_then(|v| v.as_str()).unwrap().to_string())
+            .collect();
+        let mut reference = l.entries.clone();
+        reference.sort_by(|a, b| (b.cur, b.total).cmp(&(a.cur, a.total)));
+        let want: Vec<String> = reference.iter().map(|e| e.sender.clone()).collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 12);
+        // Pinned order, captured from the std stable sort before the trim.
+        assert_eq!(
+            got,
+            ["s10", "s11", "s3", "s7", "s1", "s9", "s4", "s6", "s0", "s2", "s8", "s5"]
+        );
+        // `top` truncates after sorting.
+        let top3 = l.sender_report(3, 100.0);
+        assert_eq!(top3.as_array().unwrap().len(), 3);
+    }
+}
