@@ -1,9 +1,9 @@
 ---
 phase: "12"
 slug: distributed-tracing-context-propagation
-status: draft
+status: executed-size-gate-blocked
 nyquist_compliant: false
-wave_0_complete: false
+wave_0_complete: true
 created: "2026-11-21"
 ---
 
@@ -30,21 +30,21 @@ created: "2026-11-21"
 
 | Requirement | Behavior | Test Type | Automated Command | File Exists |
 |-------------|----------|-----------|-------------------|-------------|
-| OTEL-03 | Router ingress/route/egress spans, attrs, no payload | integration | `python -m unittest tests.test_otel_tracing` | ❌ W0 |
-| OTEL-03 | Native emits same span set via route_native + trace_end | integration | `python -m unittest tests.test_native_trace` | ❌ W0 |
-| OTEL-03 | Python/native span parity | parity | `python -m unittest tests.test_trace_parity` | ❌ W0 |
-| OTEL-04 | Per-adapter extract/inject (MQTT5, AMQP, Kafka, HTTP, WS) | unit | `python -m unittest tests.test_trace_propagation_plugins` | ❌ W0 |
-| OTEL-04 | W3C vector table in both parsers | unit | unittest + `cargo test --lib trace` | ❌ W0 |
-| OTEL-04 | Multi-hop MQTT→Kafka→AMQP one trace ID | integration | `python -m unittest tests.test_trace_multihop` | ❌ W0 |
-| SC4/SC5 | Absent/malformed traceparent routes+acks; off by default; outage never blocks | unit | `python -m unittest tests.test_otel_tracing tests.test_native_trace` | ❌ W0 |
-| Size gate | Edge size/RSS/throughput | script | `PYTHONPATH=src .venv/bin/python scripts/verify_edge_profile.py` | ✅ |
+| OTEL-03 | Router ingress/route/egress spans, attrs, no payload | integration | `python -m unittest tests.test_otel_tracing tests.test_trace_router tests.test_trace_tracer` | ✅ passing (12-08 gate) |
+| OTEL-03 | Native emits same span set via route_native + trace_end | integration | `python -m unittest tests.test_native_trace` | ✅ passing (21 tests; cargo `engine::route_trace_tests`) |
+| OTEL-03 | Python/native span parity | parity | `python -m unittest tests.test_trace_parity` | ✅ passing (18 scenarios, 1 skipped with reason) |
+| OTEL-04 | Per-adapter extract/inject (MQTT5, AMQP, Kafka, HTTP, WS) | unit | `python -m unittest tests.test_trace_propagation_plugins tests.test_trace_propagation_http_ws` | ✅ passing |
+| OTEL-04 | W3C vector table in both parsers | unit | unittest + `cargo test --lib trace` | ✅ passing (cargo: 227 lib tests) |
+| OTEL-04 | Multi-hop MQTT→Kafka→AMQP one trace ID | integration | `python -m unittest tests.test_trace_multihop` | ✅ passing |
+| SC4/SC5 | Absent/malformed traceparent routes+acks; off by default; outage never blocks | unit | `python -m unittest tests.test_otel_tracing tests.test_native_trace tests.test_otel_trace_outage tests.test_trace_config_matrix` | ✅ passing |
+| Size gate | Edge size/RSS/throughput | script | `PYTHONPATH=src .venv/bin/python scripts/verify_edge_profile.py` | ⚠ passes on rustc 1.100.1 (+91,768 B); FAILS the 131,072 B lib limit on rustc 1.88.0 (+147,456 B) and 1.90.0 (+150,000 B); escalated, see 12-SIZE.md |
 
 ## Wave 0 Requirements
 
-- [ ] `tests/test_otel_tracing.py`, `tests/test_trace_propagation_plugins.py`, `tests/test_native_trace.py`, `tests/test_trace_parity.py`, `tests/test_trace_multihop.py`
-- [ ] Extend `tests/fakes_otlp_collector.py` with span helpers; `tests/native_otlp_helpers.py`
-- [ ] Rust `trace.rs` unit tests; edge size stub measurement
-- [ ] Update `tests/test_phase1_idl_contracts.py` symbol list and `include/postoffice.h` for `po_engine_trace_end`; parity for `signal="traces"`
+- [x] `tests/test_otel_tracing.py`, `tests/test_trace_propagation_plugins.py`, `tests/test_native_trace.py`, `tests/test_trace_parity.py`, `tests/test_trace_multihop.py`
+- [x] Extend `tests/fakes_otlp_collector.py` with span helpers; `tests/native_otlp_helpers.py`
+- [x] Rust `trace.rs` unit tests; edge size stub measurement
+- [x] Update `tests/test_phase1_idl_contracts.py` symbol list and `include/postoffice.h` for `po_engine_trace_end`; parity for `signal="traces"`
 
 ## Manual-Only Verifications
 
@@ -52,10 +52,10 @@ All phase behaviors have automated verification.
 
 ## Validation Sign-Off
 
-- [ ] All tasks have automated verify or Wave 0 dependencies
-- [ ] No 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have automated verify or Wave 0 dependencies
+- [x] No 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [ ] `nyquist_compliant: true` set in frontmatter (withheld: every row has a passing automated test, but the size-gate row fails on the pinned-style toolchains 1.88.0 and 1.90.0; set it once the 12-SIZE.md decision is made)
 
-**Approval:** pending
+**Approval:** pending (plan 12-08 gate: Rust 227 lib + 5 fuzz tests pass, Python 1,243 tests pass, size gate blocked on older toolchains, see 12-SIZE.md)

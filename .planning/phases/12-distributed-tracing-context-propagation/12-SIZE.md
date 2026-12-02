@@ -124,3 +124,57 @@ closures, `push_u64` shared with `encode.rs`, the duplicated `kv` closure.
 
 Rule met; no escalation required. Plan 12-08 re-measures on the pinned toolchain and regenerates the
 tracked report.
+
+---
+
+# Phase gate re-measurement on installed pinned-style toolchains (plan 12-08)
+
+**Measured:** 2026-12-02 on the final phase code (HEAD `7bc5529` plus the 12-08 docs). The recorded
+baseline `docs/benchmarks/edge_size_baseline.json` used `rustc 1.89.0`; that toolchain is not installed
+on this machine and was not downloaded. 1.88.0 and 1.90.0 bracket it, so both were measured, plus the
+default stable toolchain, and the Phase 11 closing commit `4992e3a` was measured on the same toolchains
+(`git archive` copy built in a scratch directory) to isolate what Phase 12 costs on each.
+
+**Method:** `RUSTUP_TOOLCHAIN=<v> CARGO_TARGET_DIR=/datanapps/cargo-target/po12-08-edge[-base]-<v>
+scripts/verify_edge_profile.py --output /datanapps/claude-tmp/po-tmp/po12-08-edge[-base]-report-<v>.json`
+(private target directories; the shared `/datanapps/cargo-target/po-target-edge` was not touched; the tracked
+`docs/benchmarks/edge_profile_report.json` was not regenerated, see Decision).
+
+| Toolchain | Phase 11 close `4992e3a` lib delta | Phase 12 final lib delta | Phase 12 cost | Rule `<= 118,784` | Hard limit `<= 131,072` | verify_edge_profile |
+|-----------|-----------------------------------|--------------------------|---------------|-------------------|-------------------------|---------------------|
+| rustc 1.88.0 | +90,112 B | **+147,456 B** | +57,344 B | FAIL (+28,672 B over) | FAIL (+16,384 B over) | `all_gates_passed: false` |
+| rustc 1.90.0 | +96,408 B | **+150,000 B** | +53,592 B | FAIL (+31,216 B over) | FAIL (+18,928 B over) | `all_gates_passed: false` |
+| rustc 1.100.1 (stable, default) | +41,288 B | **+91,768 B** | +50,480 B | met (27,016 B slack) | met (39,304 B headroom) | `all_gates_passed: true` |
+
+(`libpostoffice.so` stripped: 1,085,976 B on 1.88.0, 1,088,520 B on 1.90.0, 1,030,288 B on 1.100.1.
+Baseline 938,520 B. The tracked report committed with Phase 11 recorded +98,304 B under rustc 1.89.0 for the
+Phase 11 code, which agrees with the 1.88.0 and 1.90.0 base numbers.)
+
+Every other gate passed on every toolchain: worker stripped 610,968 B (1.88.0), 629,688 B (1.90.0) and
+581,800 B (1.100.1), all under 1,048,576 B; idle RSS 13.84, 14.03 and 13.79 MB (limit 64 MB); loaded RSS
+37.41, 37.47 and 37.41 MB (limit 128 MB); throughput 10,715, 10,653 and 11,434 msg/s (target 1,000);
+`otlp_exercised_gate` true. The only failing gate is the library size gate, and only on the older toolchains.
+
+## Conclusion
+
+Phase 12 adds roughly 50 to 57 KB to the stripped library on every toolchain. The old toolchains are about
+57 KB larger than 1.100.1 for the same code, which is why the earlier plan gates (all on 1.100.1) passed with
+27 KB of slack to the rule while the same code is 16 to 19 KB over the hard limit on 1.88.0 and 1.90.0. The
+rule, the limit, the baseline, the script, `Cargo.toml`, `Cargo.lock` and every cargo feature are unchanged.
+
+## Decision (blocker, escalated per planning D-09)
+
+Plan 12-08 does not relax or work around the gate. It returns this as an architectural decision for the user:
+
+1. Re-record the baseline (and decide the pinned toolchain) on a toolchain such as 1.100.1; the delta limit
+   then keeps meaning "growth on the same compiler". This is a baseline change and needs approval.
+2. Keep the 1.89.0-era baseline and trim roughly 19 KB on 1.90.0 (about 16 KB on 1.88.0) from the library, for
+   example the candidates already named above (`route_core` hook closures, `push_u64` shared with `encode.rs`,
+   the duplicated `kv` closure, `parse_endpoint`'s `format!` sites). This needs a follow-up plan.
+3. Take tracing out of the edge profile behind a cargo feature (changes the "no cargo feature" decision).
+
+Not done by this plan: regenerating the tracked `docs/benchmarks/edge_profile_report.json` (it does not record
+its toolchain, and a 1.100.1 report would show a smaller delta than Phase 11 recorded, which would mislead).
+The scratch report from the default toolchain is `/datanapps/claude-tmp/po-tmp/po12-08-edge-report-1.100.1.json`;
+regenerate with `CARGO_TARGET_DIR=<private dir> PYTHONPATH=src .venv/bin/python scripts/verify_edge_profile.py`
+once the toolchain decision is made.
