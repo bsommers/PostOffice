@@ -2743,3 +2743,6 @@ mod tests {
 
 #[cfg(test)]
 mod route_trace_tests;
+
+#[cfg(test)]
+mod payload_pin_tests;

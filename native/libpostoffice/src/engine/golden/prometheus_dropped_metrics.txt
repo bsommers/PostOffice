@@ -1,0 +1,21 @@
+# HELP postoffice_messages_routed_total Total number of messages routed through PostOffice
+# TYPE postoffice_messages_routed_total counter
+# HELP postoffice_routing_errors_total Total number of routing and delivery errors encountered
+# TYPE postoffice_routing_errors_total counter
+# HELP postoffice_routing_duration_seconds Time taken in seconds to route a message from ingress to egress dispatch
+# TYPE postoffice_routing_duration_seconds histogram
+# HELP postoffice_dlq_messages_total Total number of messages routed to a Dead Letter Queue
+# TYPE postoffice_dlq_messages_total counter
+# HELP postoffice_dlq_refused_total Total number of Dead Letter Queue writes refused by the DLQ budget
+# TYPE postoffice_dlq_refused_total counter
+# HELP postoffice_ingress_total Messages stopped by the ingress firewall
+# TYPE postoffice_ingress_total counter
+# HELP postoffice_sender_events_total Problem events attributed to senders, by category (per-sender detail: sender_report)
+# TYPE postoffice_sender_events_total counter
+# HELP postoffice_inflight_messages Messages accepted from a source and not yet acknowledged or negatively acknowledged
+# TYPE postoffice_inflight_messages gauge
+# HELP postoffice_control_events_total Control Plane events and state entries seen by a Data Plane worker, by outcome
+# TYPE postoffice_control_events_total counter
+# HELP postoffice_otel_dropped_total Telemetry export items (batches or spans) dropped before delivery, by signal
+# TYPE postoffice_otel_dropped_total counter
+postoffice_otel_dropped_total{signal="metrics"} 2.0

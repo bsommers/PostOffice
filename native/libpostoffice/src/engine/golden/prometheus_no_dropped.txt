@@ -1,0 +1,70 @@
+# HELP postoffice_messages_routed_total Total number of messages routed through PostOffice
+# TYPE postoffice_messages_routed_total counter
+postoffice_messages_routed_total{source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀",status="q\"b\\n\nl\r\t\u0001\u001fend é中😀",target_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_messages_routed_total{source_broker="src",status="success",target_broker="dst"} 2.0
+postoffice_messages_routed_total{source_broker="src",status="failed",target_broker="dst2"} 1.0
+# HELP postoffice_routing_errors_total Total number of routing and delivery errors encountered
+# TYPE postoffice_routing_errors_total counter
+postoffice_routing_errors_total{error_type="q\"b\\n\nl\r\t\u0001\u001fend é中😀",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_errors_total{error_type="timeout",source_broker="src"} 1.0
+# HELP postoffice_routing_duration_seconds Time taken in seconds to route a message from ingress to egress dispatch
+# TYPE postoffice_routing_duration_seconds histogram
+postoffice_routing_duration_seconds_bucket{le="0.005",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.01",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.025",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.05",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.075",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.1",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.25",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.0
+postoffice_routing_duration_seconds_bucket{le="0.5",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="0.75",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="1.0",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="2.5",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="5.0",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="7.5",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="10.0",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_bucket{le="+Inf",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_count{source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_routing_duration_seconds_sum{source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 0.3
+postoffice_routing_duration_seconds_bucket{le="0.005",source_broker="src"} 4.0
+postoffice_routing_duration_seconds_bucket{le="0.01",source_broker="src"} 4.0
+postoffice_routing_duration_seconds_bucket{le="0.025",source_broker="src"} 4.0
+postoffice_routing_duration_seconds_bucket{le="0.05",source_broker="src"} 4.0
+postoffice_routing_duration_seconds_bucket{le="0.075",source_broker="src"} 5.0
+postoffice_routing_duration_seconds_bucket{le="0.1",source_broker="src"} 5.0
+postoffice_routing_duration_seconds_bucket{le="0.25",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="0.5",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="0.75",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="1.0",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="2.5",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="5.0",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="7.5",source_broker="src"} 6.0
+postoffice_routing_duration_seconds_bucket{le="10.0",source_broker="src"} 7.0
+postoffice_routing_duration_seconds_bucket{le="+Inf",source_broker="src"} 8.0
+postoffice_routing_duration_seconds_count{source_broker="src"} 8.0
+postoffice_routing_duration_seconds_sum{source_broker="src"} 30.2685
+# HELP postoffice_dlq_messages_total Total number of messages routed to a Dead Letter Queue
+# TYPE postoffice_dlq_messages_total counter
+postoffice_dlq_messages_total{dlq_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀",dlq_topic="q\"b\\n\nl\r\t\u0001\u001fend é中😀",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_dlq_messages_total{dlq_broker="kafka",dlq_topic="dead",source_broker="src"} 1.0
+# HELP postoffice_dlq_refused_total Total number of Dead Letter Queue writes refused by the DLQ budget
+# TYPE postoffice_dlq_refused_total counter
+postoffice_dlq_refused_total{reason="q\"b\\n\nl\r\t\u0001\u001fend é中😀",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_dlq_refused_total{reason="budget",source_broker="src"} 1.0
+# HELP postoffice_ingress_total Messages stopped by the ingress firewall
+# TYPE postoffice_ingress_total counter
+postoffice_ingress_total{action="q\"b\\n\nl\r\t\u0001\u001fend é中😀",rule="q\"b\\n\nl\r\t\u0001\u001fend é中😀",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_ingress_total{action="drop",rule="rule1",source_broker="src"} 1.0
+# HELP postoffice_sender_events_total Problem events attributed to senders, by category (per-sender detail: sender_report)
+# TYPE postoffice_sender_events_total counter
+postoffice_sender_events_total{category="q\"b\\n\nl\r\t\u0001\u001fend é中😀",source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
+postoffice_sender_events_total{category="malformed",source_broker="src"} 1.0
+# HELP postoffice_inflight_messages Messages accepted from a source and not yet acknowledged or negatively acknowledged
+# TYPE postoffice_inflight_messages gauge
+postoffice_inflight_messages{source_broker="neg"} 0.0
+postoffice_inflight_messages{source_broker="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 4.0
+postoffice_inflight_messages{source_broker="src"} 1.0
+# HELP postoffice_control_events_total Control Plane events and state entries seen by a Data Plane worker, by outcome
+# TYPE postoffice_control_events_total counter
+postoffice_control_events_total{result="applied"} 1.0
+postoffice_control_events_total{result="q\"b\\n\nl\r\t\u0001\u001fend é中😀"} 1.0
