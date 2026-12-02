@@ -286,7 +286,7 @@ fn sampled_parent_produces_the_full_ingress_route_egress_chain() {
     let (h1, tp1, ts1) = m.start_egress("src:a/b->t1:x", "t1", "kafka", "x", 5);
     let (h2, tp2, _) = m.start_egress("src:a/b->t2:y", "t2", "amqp", "y", 6);
     m.finish();
-    assert_eq!((h1, h2), (1, 2));
+    assert!(h1 != 0 && h2 > h1, "handles are distinct and increasing");
     assert_eq!(ts1.as_deref(), Some("congo=t61rcWkgMzE"));
     assert!(tp1.starts_with(&format!("00-{TRACE_HEX}-")) && tp1.ends_with("-01"));
     assert!(tp2.ends_with("-01") && tp1 != tp2);
@@ -488,13 +488,13 @@ fn open_table_evicts_the_oldest_and_unknown_handles_are_noops() {
     let (h1, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
     let (h2, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
     let (h3, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
-    assert_eq!((h1, h2, h3), (1, 2, 3));
+    assert!(h1 != 0 && h1 < h2 && h2 < h3);
     assert_eq!(r.open_len(), 2);
     assert_eq!(dropped.load(Ordering::Relaxed), 1);
     let before = r.ring_len();
     r.end_egress(h1, true); // evicted
     r.end_egress(0, true);
-    r.end_egress(9_999, false);
+    r.end_egress(u64::MAX, false);
     assert_eq!(r.ring_len(), before);
     r.end_egress(h2, true);
     r.end_egress(h2, true); // second end is a no-op
@@ -505,7 +505,7 @@ fn open_table_evicts_the_oldest_and_unknown_handles_are_noops() {
 }
 
 #[test]
-fn handles_are_strictly_increasing_from_one_and_below_two_pow_53() {
+fn handles_are_strictly_increasing_and_below_two_pow_53() {
     let (r, _) = rec_with(1.0, 4096, 4096);
     let mut m = begin(&r, Some(TP), None);
     m.begin_route();
@@ -515,7 +515,31 @@ fn handles_are_strictly_increasing_from_one_and_below_two_pow_53() {
         assert!(h > last && h < (1u64 << 53));
         last = h;
     }
-    assert_eq!(last, 100);
+}
+
+#[test]
+fn handles_are_unique_across_recorders_so_a_stale_handle_is_a_noop() {
+    // WR-01: a recorder restart must not reissue handles a host may still hold.
+    let (old, _) = rec();
+    let mut m = begin(&old, Some(TP), None);
+    m.begin_route();
+    let (stale, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
+    m.finish();
+    drop(old);
+
+    let (fresh, _) = rec();
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let mut m = begin(&fresh, Some(TP), None);
+        m.begin_route();
+        let (h, _, _) = m.start_egress("r", "t", "mqtt", "x", 1);
+        m.finish();
+        handles.push(h);
+    }
+    assert!(!handles.contains(&stale), "stale handle {stale} was reissued");
+    let (open, ring) = (fresh.open_len(), fresh.ring_len());
+    fresh.end_egress(stale, false);
+    assert_eq!((fresh.open_len(), fresh.ring_len()), (open, ring));
 }
 
 #[test]

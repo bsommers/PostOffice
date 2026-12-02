@@ -35,6 +35,9 @@ const MAX_HEADER_LEN: usize = 512;
 const MAX_TRACESTATE_MEMBERS: usize = 32;
 /// Handles stay below 2^53 so a JSON number represents them exactly.
 const MAX_HANDLE: u64 = (1u64 << 53) - 1;
+/// Process-wide handle source: handles never repeat across recorder restarts, so a stale handle
+/// held by a host is an unknown handle (a no-op) rather than another span's.
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 const TWO_POW_56: f64 = 72057594037927936.0;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -440,7 +443,6 @@ struct Inner {
     ring: VecDeque<SpanData>,
     /// Open egress spans in strictly increasing handle order.
     open: VecDeque<(u64, Box<SpanData>)>,
-    next_handle: u64,
 }
 
 /// Bounded span sink shared by routing (producer) and the exporter thread (consumer).
@@ -468,7 +470,6 @@ impl TraceRecorder {
             inner: Mutex::new(Inner {
                 ring: VecDeque::new(),
                 open: VecDeque::new(),
-                next_handle: 1,
             }),
             ids: IdGen::new(),
             dropped,
@@ -500,11 +501,11 @@ impl TraceRecorder {
     /// Registers an open egress span and returns its handle (0 only past 2^53, unreachable).
     fn open_insert(&self, span: SpanData) -> u64 {
         let mut g = self.lock();
-        let h = g.next_handle;
+        // Taken under the lock so `open` stays in increasing handle order.
+        let h = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
         if h >= MAX_HANDLE {
             return 0;
         }
-        g.next_handle = h + 1;
         if g.open.len() >= self.open_cap {
             g.open.pop_front();
             self.dropped.fetch_add(1, Ordering::Relaxed);
