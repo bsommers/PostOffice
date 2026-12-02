@@ -349,7 +349,7 @@ Every adapter extracts an incoming context and injects the child context on egre
 
 ### Sampling and tracestate
 
-- **Parent-based ratio sampling.** A valid incoming `traceparent` decides: its sampled flag wins. For a new root the ratio from `OTEL_TRACES_SAMPLER_ARG` applies, deterministically from the trace id. Every `OTEL_TRACES_SAMPLER` variant stays parent-based, so `always_off` creates no new roots but still records messages whose upstream parent was sampled.
+- **Parent-based ratio sampling.** A valid incoming `traceparent` decides: its sampled flag wins. For a new root the ratio from `OTEL_TRACES_SAMPLER_ARG` applies, deterministically from the trace id. Every `OTEL_TRACES_SAMPLER` variant stays parent-based, so `always_off` creates no new roots but still records messages whose upstream parent was sampled. An incoming sampled flag is honored even with `always_off` or a ratio of 0; to cap span volume from untrusted senders, rely on the ingress firewall and in-flight limits rather than on the sampler.
 - **Unsampled messages** record nothing and export nothing, but still propagate a `traceparent` with flags `00`, so a downstream hop keeps the decision.
 - **`traceparent`** follows W3C Trace Context: version `00` is exactly 55 lowercase characters, version `ff`, all-zero ids, uppercase hex and surrounding whitespace are invalid, and a newer version is parsed on its first four fields. An invalid value, and any `tracestate` that came with it, is discarded.
 - **`tracestate`** is passed through verbatim when valid (at most 32 members and 512 characters, W3C key and value rules, no duplicate keys) and dropped entirely when invalid; it is never truncated. It is exported as `traceState` on each span. PostOffice never adds a vendor entry.
